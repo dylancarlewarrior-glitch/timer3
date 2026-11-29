@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        year: [2020]
+        year: [2020, 2021, 2022, 2023, 2024, 2025, 2026]
     steps:
       - name: Download and validate public Binance futures candles
         env:
@@ -50,7 +50,7 @@ jobs:
                                   t=int(r[0]);t=t//1000 if t>10**14 else t
                                   o,h,l,c=[Decimal(v) for v in r[1:5]]
                                   assert 0<l<=min(o,c)<=max(o,c)<=h
-                                  vals=[v*1000000 for v in (o,c)]
+                                  vals=[v*1000000 for v in (o,h,l,c)]
                                   assert all(v==int(v) for v in vals)
                                   rows.append((t,*map(int,vals)))
                       return rows
@@ -64,12 +64,12 @@ jobs:
           assert all(b[0]-a[0]==3600000 for a,b in zip(rows,rows[1:]))
           for i in range(0,len(rows),500):
               chunk=rows[i:i+500]; buf=bytearray();last=0
-              for t,o,c in chunk:
-                  for v in (o,c):
+              for t,o,h,l,c in chunk:
+                  for v in (o,h,l,c):
                       delta=v-last;last=v;n=delta*2 if delta>=0 else -2*delta-1
                       while n>=128:
                           buf.append((n&127)|128);n>>=7
                       buf.append(n)
-              print(f'OHLC_DATA:{chunk[0][0]}:{len(chunk)}:{base64.b64encode(buf).decode()}',flush=True)
+              print(f'OHLC4_DATA:{chunk[0][0]}:{len(chunk)}:{base64.b64encode(buf).decode()}',flush=True)
           print(f'Validated {len(rows)} hourly bars from {start} to {end} exclusive.')
           PY
