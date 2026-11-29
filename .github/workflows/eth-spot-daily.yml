@@ -1,0 +1,48 @@
+name: Public ETH spot daily data validation
+on:
+  push:
+    branches: ['research/eth-annual-backtest']
+    paths: ['.github/workflows/eth-spot-daily.yml']
+permissions:
+  contents: read
+jobs:
+  spot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Fetch public spot daily candles
+        run: |
+          python - <<'PY'
+          import csv,datetime as dt,io,urllib.request,zipfile,json,concurrent.futures,time
+          UTC=dt.timezone.utc
+          tasks=[f'{y}-{m:02d}' for y in range(2019,2027) for m in range(1,13) if (y,m)<(2026,11)]
+          def fetch(tag):
+              url=f'https://data.binance.vision/data/spot/monthly/klines/ETHUSDT/1d/ETHUSDT-1d-{tag}.zip'
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(url,timeout=20) as r: b=r.read()
+                      with zipfile.ZipFile(io.BytesIO(b)) as z:
+                          assert z.testzip() is None
+                          with z.open(z.namelist()[0]) as f:
+                              rows=[]
+                              for r in csv.reader(io.TextIOWrapper(f,encoding='utf-8-sig')):
+                                  if not r or not r[0].isdigit(): continue
+                                  t=int(r[0]); t=t//1000 if t>10**14 else t
+                                  o,h,l,c=map(float,r[1:5])
+                                  assert 0<l<=min(o,c)<=max(o,c)<=h
+                                  rows.append([t,o,h,l,c])
+                          return tag,rows
+                  except Exception as e:
+                      if i==2: raise RuntimeError(f'{tag}: {e}')
+                      time.sleep(i+1)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as p:
+              rows=[]
+              for tag,b in p.map(fetch,tasks):
+                  rows.extend(b)
+                  print('SPOT:'+tag+':'+json.dumps(b,separators=(',',':')))
+          start=int(dt.datetime(2019,1,1,tzinfo=UTC).timestamp()*1000)
+          end=int(dt.datetime(2026,11,1,tzinfo=UTC).timestamp()*1000)
+          assert len(rows)==(end-start)//86400000
+          assert all(r[0]==start+i*86400000 for i,r in enumerate(rows))
+          print('VALIDATED',len(rows))
+          PY
