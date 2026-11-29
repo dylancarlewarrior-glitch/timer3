@@ -1,0 +1,48 @@
+name: Public ETH funding rate validation
+on:
+  push:
+    branches: ['research/eth-annual-backtest']
+    paths: ['.github/workflows/eth-funding-history.yml']
+permissions:
+  contents: read
+jobs:
+  funding:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Fetch Binance funding rates
+        run: |
+          python - <<'PY'
+          import csv,datetime as dt,io,urllib.request,zipfile,json,concurrent.futures,time
+          UTC=dt.timezone.utc
+          start=dt.datetime(2020,1,1,tzinfo=UTC)
+          end=dt.datetime(2026,11,29,tzinfo=UTC)
+          tasks=[f'{y}-{m:02d}' for y in range(2020,2027) for m in range(1,13) if (y,m)<(2026,11)]
+          def fetch(tag):
+              url=f'https://data.binance.vision/data/futures/um/monthly/fundingRate/ETHUSDT/ETHUSDT-fundingRate-{tag}.zip'
+              for i in range(3):
+                  try:
+                      with urllib.request.urlopen(url,timeout=20) as r: b=r.read()
+                      with zipfile.ZipFile(io.BytesIO(b)) as z:
+                          assert z.testzip() is None
+                          with z.open(z.namelist()[0]) as f:
+                              rows=[]
+                              for r in csv.reader(io.TextIOWrapper(f,encoding='utf-8-sig')):
+                                  if not r or not r[0].isdigit(): continue
+                                  rows.append([int(r[0]),float(r[-1])])
+                          return tag,rows
+                  except Exception as e:
+                      if i==2: return tag,str(e)
+                      time.sleep(i+1)
+          with concurrent.futures.ThreadPoolExecutor(max_workers=8) as p:
+              for tag,rows in p.map(fetch,tasks):
+                  if isinstance(rows,str): print('MISSING',tag,rows)
+                  else: print('FUNDING:'+tag+':'+json.dumps(rows,separators=(',',':')))
+          # The current incomplete month is sourced from the public futures API if reachable.
+          a=int(dt.datetime(2026,11,1,tzinfo=UTC).timestamp()*1000);b=int(end.timestamp()*1000)
+          try:
+              url=f'https://fapi.binance.com/fapi/v1/fundingRate?symbol=ETHUSDT&startTime={a}&endTime={b-1}&limit=1000'
+              with urllib.request.urlopen(url,timeout=20) as r: rows=json.load(r)
+              print('FUNDING:2026-11:'+json.dumps([[int(x['fundingTime']),float(x['fundingRate'])] for x in rows],separators=(',',':')))
+          except Exception as e: print('MISSING 2026-11',e)
+          PY
