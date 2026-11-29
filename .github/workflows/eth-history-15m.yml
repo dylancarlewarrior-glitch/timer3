@@ -1,0 +1,75 @@
+name: Public ETH 15m historical data validation
+on:
+  push:
+    branches: ['research/eth-annual-backtest']
+    paths: ['.github/workflows/eth-history-15m.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  market-data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        year: [2020, 2021, 2022, 2023, 2024, 2025, 2026]
+    steps:
+      - name: Download and validate public Binance futures candles
+        env:
+          YEAR: ${{ matrix.year }}
+        run: |
+          python - <<'PY'
+          import base64,csv,datetime as dt,io,os,time,urllib.request,urllib.error,zipfile
+          from decimal import Decimal
+          from concurrent.futures import ThreadPoolExecutor
+          y=int(os.environ['YEAR'])
+          UTC=dt.timezone.utc
+          def date(y,m=1,d=1): return dt.datetime(y,m,d,tzinfo=UTC)
+          def nxt(d): return date(d.year+(d.month==12),d.month%12+1)
+          start=date(y)
+          end=date(2026,11,29) if y==2026 else date(y+1)
+          tasks=[]
+          d=start
+          while nxt(d)<=end:
+              tasks.append(('monthly',d.strftime('%Y-%m'))); d=nxt(d)
+          while d<end:
+              tasks.append(('daily',d.strftime('%Y-%m-%d')));d+=dt.timedelta(days=1)
+          def fetch(item):
+              period,tag=item
+              url=f'https://data.binance.vision/data/futures/um/{period}/klines/ETHUSDT/15m/ETHUSDT-15m-{tag}.zip'
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(url,timeout=30) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                          if z.testzip(): raise ValueError('ZIP CRC')
+                          rows=[]
+                          with z.open(z.namelist()[0]) as f:
+                              for r in csv.reader(io.TextIOWrapper(f,encoding='utf-8-sig')):
+                                  if not r or not r[0].strip().isdigit(): continue
+                                  t=int(r[0]);t=t//1000 if t>10**14 else t
+                                  o,h,l,c=[Decimal(v) for v in r[1:5]]
+                                  assert 0<l<=min(o,c)<=max(o,c)<=h
+                                  vals=[v*1000000 for v in (o,h,l,c)]
+                                  assert all(v==int(v) for v in vals)
+                                  rows.append((t,*map(int,vals)))
+                      return rows
+                  except Exception:
+                      if attempt==2: raise RuntimeError(f'Failed archive: {url}') from None
+                      time.sleep(attempt+1)
+          with ThreadPoolExecutor(max_workers=6) as p:
+              rows=sorted(r for batch in p.map(fetch,tasks) for r in batch)
+          assert len(rows)==int((end-start).total_seconds()//900)
+          assert rows[0][0]==int(start.timestamp()*1000)
+          assert all(b[0]-a[0]==900000 for a,b in zip(rows,rows[1:]))
+          for i in range(0,len(rows),250):
+              chunk=rows[i:i+250]; buf=bytearray();last=0
+              for t,o,h,l,c in chunk:
+                  for v in (o,h,l,c):
+                      delta=v-last;last=v;n=delta*2 if delta>=0 else -2*delta-1
+                      while n>=128:
+                          buf.append((n&127)|128);n>>=7
+                      buf.append(n)
+              print(f'OHLC4_DATA:{chunk[0][0]}:{len(chunk)}:{base64.b64encode(buf).decode()}',flush=True)
+          print(f'Validated {len(rows)} 15-minute bars from {start} to {end} exclusive.')
+          PY
