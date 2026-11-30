@@ -132,5 +132,20 @@ jobs:
                   peak=max(peak,eq);dd=max(dd,1-eq/peak)
               final=cash+(side*q*(bars[-1][4]-entry) if side else 0)
               return dict(lev=lev,final=round(final,8),dd=round(dd*100,4),entries=entries,closed=closed,wins=wins,liq=liq,open=side,funding=round(fundpaid,4),fees=round(fees,4))
+          diag=dict(ready=0,oversold=0,overbought=0,long_local=0,short_local=0,long_full=0,short_full=0,local_examples=[],min_rsi_above=100.,max_rsi_below=0.)
+          for i in range(first,len(bars)):
+              t,o,h,l,c=bars[i];e,r,a,c4,e4=signals[i]
+              if not all(map(math.isfinite,(e,r,a,c4,e4))) or a<=0:continue
+              diag['ready']+=1
+              diag['oversold']+=r<31;diag['overbought']+=r>69
+              if c>e:diag['min_rsi_above']=min(diag['min_rsi_above'],r)
+              if c<e:diag['max_rsi_below']=max(diag['max_rsi_below'],r)
+              if c>e and r<31:
+                  diag['long_local']+=1;diag['long_full']+=c4>e4
+                  if len(diag['local_examples'])<5:diag['local_examples'].append([t,'long',c,e,r,c4,e4])
+              if c<e and r>69:
+                  diag['short_local']+=1;diag['short_full']+=c4<e4
+                  if len(diag['local_examples'])<5:diag['local_examples'].append([t,'short',c,e,r,c4,e4])
+          print('DIAG:'+json.dumps(dict(year=y,**diag),separators=(',',':')),flush=True)
           print('RESULT:'+json.dumps(dict(year=y,bars=len(bars)-first,warmup=first,funding=len(fr),results=[run(k) for k in range(1,6)]),separators=(',',':')),flush=True)
           PY
