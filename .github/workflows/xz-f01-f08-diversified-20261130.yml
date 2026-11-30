@@ -1,0 +1,263 @@
+name: F01-F08 diversified strategy research
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-f01-f08-diversified-20261130.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Run F01-F08 research
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, itertools, json
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          months=pd.period_range("2020-01","2025-12",freq="M").astype(str).tolist()
+          def download(item):
+              kind,m=item
+              path=(f"klines/ETHUSDT/5m/ETHUSDT-5m-{m}.zip" if kind=="k" else f"fundingRate/ETHUSDT/ETHUSDT-fundingRate-{m}.zip")
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=50) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z: df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      if kind=="k":
+                          a=df.iloc[:,[0,1,2,3,4,5,7]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                          return kind,m,a
+                      a=df.iloc[:,[0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                      return kind,m,a
+                  except Exception:
+                      if attempt==3: raise
+                      time.sleep(2**attempt)
+          with ThreadPoolExecutor(max_workers=8) as p:
+              rows=list(p.map(download,[("k",m) for m in months]+[("f",m) for m in months]))
+          k=np.concatenate([a for kind,m,a in rows if kind=="k"])
+          f=np.concatenate([a for kind,m,a in rows if kind=="f"])
+          ts=k[:,0].astype(np.int64)
+          start=int(pd.Timestamp("2020-01-01",tz="UTC").timestamp()*1000)
+          end=int(pd.Timestamp("2026-01-01",tz="UTC").timestamp()*1000)
+          assert np.array_equal(ts,np.arange(start,end,300000)), "Missing, duplicate, or misordered 5m bars"
+          assert np.all(k[:,1:5]>0) and np.all(k[:,5:]>=0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+          assert len(f)>0 and np.all(np.diff(f[:,0])>0) and np.isfinite(f).all()
+          # Funding timestamps occasionally differ by a few ms: map to nearest preceding 5m open; reject large drift.
+          fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
+          assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000
+          assert np.all((fi>=0)&(fi<len(ts))) and len(np.unique(fi))==len(fi)
+          assert np.max(np.diff(fi))<=96 and fi[0]<=96 and len(ts)-fi[-1]<=97, "Funding coverage gap"
+          fund=np.zeros(len(ts)); fund[fi]=f[:,1]
+          op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+          years=np.array([np.searchsorted(ts,int(pd.Timestamp(f"{y}-01-01",tz="UTC").timestamp()*1000)) for y in range(2020,2027)])
+          print("DATA",len(ts),len(f),flush=True)
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def rsi(x):
+              a=np.full(len(x),np.nan); g=0.; l=0.
+              for i in range(1,15):
+                  d=x[i]-x[i-1]; g+=max(d,0)/14; l+=max(-d,0)/14
+              for i in range(14,len(x)):
+                  if i>14:
+                      d=x[i]-x[i-1]; g=(g*13+max(d,0))/14; l=(l*13+max(-d,0))/14
+                  a[i]=100*g/(g+l) if g+l>0 else 50
+              return a
+          @njit
+          def atr(h,l,c):
+              a=np.full(len(c),np.nan); tr=np.empty(len(c)); tr[0]=h[0]-l[0]
+              for i in range(1,len(c)): tr[i]=max(h[i]-l[i],abs(h[i]-c[i-1]),abs(l[i]-c[i-1]))
+              a[13]=np.mean(tr[:14])
+              for i in range(14,len(c)): a[i]=(13*a[i-1]+tr[i])/14
+              return a
+          
+          # F-series: all signals use only complete bars; daily VWAP uses exchange quote/base volume.
+          v=k[:,5]; qv=k[:,6]
+          assert np.isfinite(k).all() and np.all(v>=0) and np.all(qv>=0)
+          dayv=np.cumsum(v.reshape(-1,288),axis=1).ravel()
+          dayq=np.cumsum(qv.reshape(-1,288),axis=1).ravel()
+          vwap=np.divide(dayq,dayv,out=np.full(len(v),np.nan),where=dayv>0)
+          def lag(x): return np.r_[np.nan,x[:-1]]
+          def rolling(x,n,kind):
+              z=pd.Series(x).rolling(n,min_periods=n)
+              return getattr(z,kind)().to_numpy()
+          def wilder(x,n):
+              # Input may begin with NaN; start after first n finite observations.
+              out=np.full(len(x),np.nan)
+              valid=np.flatnonzero(np.isfinite(x))
+              if len(valid)<n: return out
+              i=valid[n-1]; out[i]=np.mean(x[valid[:n]])
+              for j in range(i+1,len(x)):
+                  if np.isfinite(x[j]): out[j]=(out[j-1]*(n-1)+x[j])/n
+              return out
+          def adx(h,l,c,a):
+              up=h-lag(h); dn=lag(l)-l
+              plus=np.where(up>np.maximum(dn,0),up,0.); minus=np.where(dn>np.maximum(up,0),dn,0.)
+              plus[0]=np.nan; minus[0]=np.nan
+              p=wilder(plus,14); m=wilder(minus,14)
+              denom=p+m
+              dx=np.divide(100*np.abs(p-m),denom,out=np.full(len(p),np.nan),where=denom>0)
+              return wilder(dx,14)
+          @njit
+          def retest(c,h,l,a,hh,ll,window,tol):
+              sig=np.zeros(len(c),np.int8)
+              direction=0; level=0.; age=0
+              for j in range(1,len(c)):
+                  if direction!=0:
+                      age+=1
+                      if age>window or not np.isfinite(a[j]): direction=0
+                      elif direction==1:
+                          if c[j]<level-tol*a[j]: direction=0
+                          elif l[j]<=level+tol*a[j] and c[j]>=level and c[j]>c[j-1]:
+                              sig[j]=1; direction=0; continue
+                      else:
+                          if c[j]>level+tol*a[j]: direction=0
+                          elif h[j]>=level-tol*a[j] and c[j]<=level and c[j]<c[j-1]:
+                              sig[j]=-1; direction=0; continue
+                  if direction==0:
+                      if c[j]>hh[j] and c[j-1]<=hh[j-1]: direction=1; level=hh[j]; age=0
+                      elif c[j]<ll[j] and c[j-1]>=ll[j-1]: direction=-1; level=ll[j]; age=0
+              return sig
+          
+          @njit
+          def run(op,hi,lo,cl,fund,r,signals,a,n,dist,rr,lev,beg,end,rsi_mode):
+              cash=1000.; peak=1000.; dd=0.; side=0; pending=0; qty=0.; ep=0.; before=0.
+              opened=0; closed=0; wins=0; gp=0.; gl=0.; liq=0; stop=0.; target=0.; sa=0.
+              fees=0.; funding=0.; slips=0.
+              for i in range(beg,end):
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i]; cash+=fc; funding+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1; closed+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  if pending==2 and side!=0:
+                      px=op[i]*(1-side*.0002); fee=qty*px*.0005
+                      cash+=side*qty*(px-ep)-fee; fees+=fee; slips+=qty*abs(px-op[i])
+                      p=cash-before; closed+=1
+                      if p>0: wins+=1; gp+=p
+                      elif p<0: gl-=p
+                      side=0
+                  elif (pending==1 or pending==-1) and side==0 and cash>0:
+                      side=pending; ep=op[i]*(1+side*.0002); before=cash; qty=cash*lev/ep
+                      fee=qty*ep*.0005; cash-=fee; fees+=fee; slips+=qty*abs(ep-op[i]); opened+=1
+                      stop=ep-side*dist*sa; target=ep+side*dist*sa*rr
+                  pending=0
+                  if side!=0:
+                      worst=lo[i] if side==1 else hi[i]
+                      hit_s=rsi_mode==0 and ((side==1 and lo[i]<=stop) or (side==-1 and hi[i]>=stop))
+                      hit_t=rsi_mode==0 and ((side==1 and hi[i]>=target) or (side==-1 and lo[i]<=target))
+                      # If both levels occur in one 5m bar, stop wins unless open already crosses target.
+                      target_at_open=hit_t and ((side==1 and op[i]>=target) or (side==-1 and op[i]<=target))
+                      raw=0.
+                      if target_at_open: raw=target
+                      elif hit_s: raw=min(op[i],stop) if side==1 else max(op[i],stop)
+                      elif hit_t: raw=target
+                      if raw>0:
+                          if cash+side*qty*(raw-ep)<=.005*qty*raw:
+                              liq+=1; closed+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                          px=raw*(1-side*.0002); fee=qty*px*.0005
+                          cash+=side*qty*(px-ep)-fee; fees+=fee; slips+=qty*abs(px-raw)
+                          p=cash-before; closed+=1
+                          if p>0: wins+=1; gp+=p
+                          elif p<0: gl-=p
+                          side=0
+                      elif cash+side*qty*(worst-ep)<=.005*qty*worst:
+                          liq+=1; closed+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  eq=cash+side*qty*(cl[i]-ep) if side!=0 else cash
+                  peak=max(peak,eq); dd=max(dd,1-eq/peak)
+                  if (i+1)%n==0:
+                      j=(i+1)//n-1
+                      if side!=0:
+                          if rsi_mode==1 and ((side==1 and (r[j]>=65 or r[j]<=25)) or (side==-1 and (r[j]<=35 or r[j]>=75))): pending=2
+                      elif np.isfinite(a[j]) and a[j]>0:
+                          pending=signals[j]; sa=a[j]
+              equity=0. if liq else (cash+side*qty*(cl[end-1]-ep) if side!=0 else cash)
+              return equity,dd,opened,closed,wins,gp,gl,liq,side!=0,fees,funding,slips
+          
+          def make_signal(longs,shorts):
+              return np.where(longs&~shorts,1,np.where(shorts&~longs,-1,0)).astype(np.int8)
+          out=[]; annual=[]
+          for n in (1,3,6,12,24):
+              c=cl[n-1::n]; o=op[::n]; h=hi.reshape(-1,n).max(axis=1); l=lo.reshape(-1,n).min(axis=1)
+              vol=v.reshape(-1,n).sum(axis=1); vw=vwap[n-1::n]
+              r=rsi(c); pr=lag(r); a=atr(h,l,c); em=ema(c,150); ax=adx(h,l,c,a)
+              ma=rolling(c,20,"mean"); sd=rolling(c,20,"std"); vm=lag(rolling(vol,20,"mean"))
+              setups=[]
+              for e,buffer in itertools.product((35,40),(0.,.25)):
+                  setups.append(("F01",f"RSI{e}-VW{buffer:g}",make_signal((c>vw+buffer*a)&(pr<e)&(r>=e),(c<vw-buffer*a)&(pr>100-e)&(r<=100-e))))
+              for z,e in itertools.product((2.,2.5),(30,35)):
+                  lower=ma-z*sd; upper=ma+z*sd
+                  setups.append(("F02",f"BB{z:g}-RSI{e}",make_signal((l<lower)&(c>lower)&(r<=e),(h>upper)&(c<upper)&(r>=100-e))))
+              for z,threshold in itertools.product((2.,2.5),(20,25)):
+                  upper=ma+z*sd; lower=ma-z*sd
+                  setups.append(("F03",f"BB{z:g}-ADX{threshold}",make_signal((c>upper)&(lag(c)<=lag(upper))&(ax>=threshold),(c<lower)&(lag(c)>=lag(lower))&(ax>=threshold))))
+              for length in (10,20,40,55):
+                  hh=lag(rolling(h,length,"max")); ll=lag(rolling(l,length,"min"))
+                  setups.append(("F04",f"N{length}",make_signal((c>hh)&(lag(c)<=lag(hh)),(c<ll)&(lag(c)>=lag(ll)))))
+              for e,mult in itertools.product((35,40),(1.,1.5)):
+                  setups.append(("F05",f"RSI{e}-VOL{mult:g}",make_signal((c>em)&(pr<e)&(r>=e)&(vol>=mult*vm),(c<em)&(pr>100-e)&(r<=100-e)&(vol>=mult*vm))))
+              for length,tol in itertools.product((10,20),(.15,.35)):
+                  hh=lag(rolling(h,length,"max")); ll=lag(rolling(l,length,"min"))
+                  ss=retest(c,h,l,a,hh,ll,6,tol)
+                  ss=np.where(((ss==1)&(c>em))|((ss==-1)&(c<em)),ss,0).astype(np.int8)
+                  setups.append(("F06",f"N{length}-TOL{tol:g}",ss))
+              for mult,buffer in itertools.product((1.5,2.),(0.,.25)):
+                  # Crossing daily VWAP on volume surge. Suppress the UTC reset bar.
+                  newday=(np.arange(len(c))%(288//n))==0
+                  setups.append(("F07",f"VOL{mult:g}-VW{buffer:g}",make_signal(~newday&(c>vw+buffer*a)&(lag(c)<=lag(vw))&(vol>=mult*vm),~newday&(c<vw-buffer*a)&(lag(c)>=lag(vw))&(vol>=mult*vm))))
+              for length,depth in itertools.product((10,20),(.1,.3)):
+                  hh=lag(rolling(h,length,"max")); ll=lag(rolling(l,length,"min"))
+                  setups.append(("F08",f"N{length}-SWEEP{depth:g}",make_signal((l<ll-depth*a)&(c>ll)&(c>o),(h>hh+depth*a)&(c<hh)&(c<o))))
+              for family,param,sig in setups:
+                  exits=[(d,rr,0) for d,rr in itertools.product((1.5,2.,3.),(1.5,2.,3.))]
+                  if family in ("F01","F02"): exits.append((0.,0.,1))
+                  for dist,rr,rm in exits:
+                      ident=f"{family}-{n*5}m-{param}-"+("RSI65-25" if rm else f"ATR{dist:g}-RR{rr:g}")
+                      def calc(beg,end):
+                          z=run(op,hi,lo,cl,fund,r,sig,a,n,dist,rr,3.,beg,end,rm)
+                          return dict(equity=z[0],dd=z[1],opens=z[2],closes=z[3],wins=z[4],gross_profit=z[5],gross_loss=z[6],liquidations=z[7],open_end=z[8],fees=z[9],funding=z[10],slippage=z[11])
+                      z=calc(0,len(ts)); yrs=[calc(years[j],years[j+1]) for j in range(6)]
+                      dev=calc(years[0],years[3]); test=calc(years[3],years[6])
+                      for j,y in enumerate(yrs): annual.append(dict(id=ident,year=2020+j,**y))
+                      out.append(dict(id=ident,family=family,minutes=n*5,params=param,atr_stop=dist,rr=rr,rsi_exit=rm,raw_signals=int(np.count_nonzero(sig)),**z,cagr=(z["equity"]/1000)**(1/6)-1,pf=z["gross_profit"]/z["gross_loss"] if z["gross_loss"] else None,yearly_opens=sum(y["opens"] for y in yrs)/6,profitable_years=sum(y["equity"]>1000 for y in yrs),worst_year_dd=max(y["dd"] for y in yrs),annual_liquidations=sum(y["liquidations"] for y in yrs),dev_cagr=(dev["equity"]/1000)**(1/3)-1,dev_dd=dev["dd"],dev_pf=dev["gross_profit"]/dev["gross_loss"] if dev["gross_loss"] else None,dev_opens=dev["opens"],dev_liq=dev["liquidations"],test_cagr=(test["equity"]/1000)**(1/3)-1,test_dd=test["dd"],test_pf=test["gross_profit"]/test["gross_loss"] if test["gross_loss"] else None,test_opens=test["opens"],test_liq=test["liquidations"]))
+              print("PERIOD_COMPLETE",n*5,len(out),flush=True)
+          df=pd.DataFrame(out); aa=pd.DataFrame(annual)
+          assert len(df)==1480 and len(aa)==8880 and df.id.is_unique
+          df.to_csv("grid.csv",index=False); aa.to_csv("annual.csv",index=False)
+          safe=df[(df.liquidations==0)&(df.annual_liquidations==0)&(df.dev_liq==0)&(df.test_liq==0)]
+          passed=safe[(safe.cagr>=.30)&(safe.dd<=.25)&(safe.pf>=1.5)&(safe.yearly_opens>=100)]
+          print("PASS_COUNT",len(passed))
+          cols=["id","cagr","dd","pf","yearly_opens","profitable_years","dev_cagr","test_cagr","test_dd"]
+          for family,g in df.groupby("family"):
+              print("FAMILY",family,"TOTAL",len(g),"PROFIT",sum(g.cagr>0),"PASS",sum(passed.family==family))
+              print(g.sort_values("cagr",ascending=False)[cols].head(3).to_string(index=False))
+          print("TOP_TARGETS",passed.sort_values("cagr",ascending=False)[cols].head(15).to_string(index=False))
+          print("TOP_FREQUENCY_PROFIT",safe[safe.cagr>0].sort_values("yearly_opens",ascending=False)[cols].head(15).to_string(index=False))
+          print("TOP_RISK_CONTROLLED",safe[(safe.cagr>0)&(safe.dd<=.35)&(safe.yearly_opens>=30)].sort_values("cagr",ascending=False)[cols].head(15).to_string(index=False))
+          # Choose one candidate per family from development metrics only; then display later-period results.
+          eligible=df[(df.dev_liq==0)&(df.dev_opens>=150)&(df.dev_cagr>0)&(df.dev_dd>0)&(df.dev_pf>=1.1)].copy()
+          eligible["dev_score"]=eligible.dev_cagr/eligible.dev_dd
+          selected=eligible.sort_values(["dev_score","id"],ascending=[False,True]).groupby("family").head(1)
+          selected.to_csv("dev_selected.csv",index=False)
+          print("DEV_SELECTED",selected[cols+["dev_pf","test_pf","test_opens"]].to_string(index=False))
+          
+          PY
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xz-f01-f08-diversified
+          path: |
+            grid.csv
+            annual.csv
+            dev_selected.csv
+            backtest.py
