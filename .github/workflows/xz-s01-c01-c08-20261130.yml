@@ -1,0 +1,407 @@
+name: S01 C01-C08 multiframe research
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-s01-c01-c08-20261130.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Run C-series and frozen BTC transfer
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, itertools, json, sys
+          symbol=sys.argv[1]
+          assert symbol in ('ETHUSDT','BTCUSDT')
+          other='BTCUSDT' if symbol=='ETHUSDT' else 'ETHUSDT'
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          months=pd.period_range("2020-01","2026-10",freq="M").astype(str).tolist()
+          def download(item):
+              kind,m=item
+              asset=other if kind=="b" else symbol
+              path=(f"klines/{asset}/5m/{asset}-5m-{m}.zip" if kind in ("k","b") else f"fundingRate/{asset}/{asset}-fundingRate-{m}.zip")
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=50) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z: df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      if kind in ("k","b"):
+                          a=df.iloc[:,[0,1,2,3,4,5,7]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                          return kind,m,a
+                      a=df.iloc[:,[0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                      return kind,m,a
+                  except Exception:
+                      if attempt==3: raise
+                      time.sleep(2**attempt)
+          with ThreadPoolExecutor(max_workers=8) as p:
+              rows=list(p.map(download,[("k",m) for m in months]+[("f",m) for m in months]+[("b",m) for m in months]))
+          k=np.concatenate([a for kind,m,a in rows if kind=="k"])
+          f=np.concatenate([a for kind,m,a in rows if kind=="f"])
+          btc=np.concatenate([a for kind,m,a in rows if kind=="b"])
+          ts=k[:,0].astype(np.int64)
+          start=int(pd.Timestamp("2020-01-01",tz="UTC").timestamp()*1000)
+          end=int(pd.Timestamp("2026-11-01",tz="UTC").timestamp()*1000)
+          assert np.array_equal(ts,np.arange(start,end,300000)), "Missing, duplicate, or misordered 5m bars"
+          assert np.array_equal(btc[:,0].astype(np.int64),ts) and np.isfinite(btc).all() and np.all(btc[:,1:5]>0)
+          assert np.all(btc[:,2]>=np.maximum(btc[:,1],btc[:,4])) and np.all(btc[:,3]<=np.minimum(btc[:,1],btc[:,4]))
+          assert np.all(k[:,1:5]>0) and np.all(k[:,5:]>=0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+          assert len(f)>0 and np.all(np.diff(f[:,0])>0) and np.isfinite(f).all()
+          # Funding timestamps occasionally differ by a few ms: map to nearest preceding 5m open; reject large drift.
+          fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
+          assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000
+          assert np.all((fi>=0)&(fi<len(ts))) and len(np.unique(fi))==len(fi)
+          assert np.max(np.diff(fi))<=96 and fi[0]<=96 and len(ts)-fi[-1]<=97, "Funding coverage gap"
+          fund=np.zeros(len(ts)); fund[fi]=f[:,1]
+          op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+          years=np.array([np.searchsorted(ts,int(pd.Timestamp(f"{y}-01-01",tz="UTC").timestamp()*1000)) for y in range(2020,2027)])
+          print("DATA",len(ts),len(f),flush=True)
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def rsi(x):
+              a=np.full(len(x),np.nan); g=0.; l=0.
+              for i in range(1,15):
+                  d=x[i]-x[i-1]; g+=max(d,0)/14; l+=max(-d,0)/14
+              for i in range(14,len(x)):
+                  if i>14:
+                      d=x[i]-x[i-1]; g=(g*13+max(d,0))/14; l=(l*13+max(-d,0))/14
+                  a[i]=100*g/(g+l) if g+l>0 else 50
+              return a
+          @njit
+          def atr(h,l,c):
+              a=np.full(len(c),np.nan); tr=np.empty(len(c)); tr[0]=h[0]-l[0]
+              for i in range(1,len(c)): tr[i]=max(h[i]-l[i],abs(h[i]-c[i-1]),abs(l[i]-c[i-1]))
+              a[13]=np.mean(tr[:14])
+              for i in range(14,len(c)): a[i]=(13*a[i-1]+tr[i])/14
+              return a
+          
+          # S01: confirmed swings -> sweep -> close-through MSS -> three-bar FVG -> limit.
+          # A pivot at k becomes available only at k+p. Old sweeps may not reuse a consumed pivot.
+          @njit
+          def setups(o,h,l,c,a,p,depth,window,body_min,frac,struct):
+              sig=np.zeros(len(c),np.int8); ent=np.zeros(len(c)); stop=np.zeros(len(c)); sweep_at=np.full(len(c),-1,np.int64)
+              ph=np.nan; pl=np.nan; ph_idx=-1; pl_idx=-1; used_h=-1; used_l=-1; prior_ph=np.nan; prior_pl=np.nan
+              side=0; sweep_i=-1; mss_i=-1; level=0.; extreme=0.; sweep_atr=0.
+              sweeps=0; shifts=0
+              for j in range(2*p,len(c)):
+                  # Confirm current pivot only after all right-hand bars have closed.
+                  k=j-p
+                  if h[k]>np.max(h[k-p:k]) and h[k]>np.max(h[k+1:j+1]):
+                      prior_ph=ph; ph=h[k]; ph_idx=k
+                  if l[k]<np.min(l[k-p:k]) and l[k]<np.min(l[k+1:j+1]):
+                      prior_pl=pl; pl=l[k]; pl_idx=k
+                  if not np.isfinite(a[j]) or not np.isfinite(ph) or not np.isfinite(pl): continue
+                  if side!=0:
+                      if (mss_i<0 and j-sweep_i>window) or (mss_i>=0 and j-mss_i>3):
+                          side=0
+                      elif (side==1 and l[j]<extreme) or (side==-1 and h[j]>extreme):
+                          side=0
+                      else:
+                          if mss_i<0 and j>sweep_i:
+                              if (side==1 and c[j]>level and c[j]-o[j]>=body_min*a[j]) or (side==-1 and c[j]<level and o[j]-c[j]>=body_min*a[j]):
+                                  mss_i=j; shifts+=1
+                          if mss_i>=0 and j-2>=sweep_i:
+                              gaplo=0.; gaphi=0.
+                              if side==1 and l[j]>h[j-2]:
+                                  gaplo=h[j-2]; gaphi=l[j]
+                              elif side==-1 and h[j]<l[j-2]:
+                                  gaplo=h[j]; gaphi=l[j-2]
+                              if gaphi-gaplo>=.05*a[j]:
+                                  price=gaphi-frac*(gaphi-gaplo) if side==1 else gaplo+frac*(gaphi-gaplo)
+                                  sl=extreme-side*.15*sweep_atr
+                                  if side*(price-sl)>0 and side*(c[j]-price)>=0:
+                                      sig[j]=side; ent[j]=price; stop[j]=sl; sweep_at[j]=sweep_i
+                                  side=0
+                                  continue
+                  if side==0:
+                      bull=pl_idx!=used_l and l[j]<pl-depth*a[j] and c[j]>pl and c[j]<ph
+                      bear=ph_idx!=used_h and h[j]>ph+depth*a[j] and c[j]<ph and c[j]>pl
+                      # Opposing pivot after swept pivot; or internal sweep preserving external pivot.
+                      if struct==1 or struct==3:
+                          bull=bull and ph_idx>pl_idx
+                          bear=bear and pl_idx>ph_idx
+                      if struct==2 or struct==3:
+                          bull=bull and np.isfinite(prior_pl) and pl>prior_pl and l[j]>prior_pl
+                          bear=bear and np.isfinite(prior_ph) and ph<prior_ph and h[j]<prior_ph
+                      if bull and not bear:
+                          side=1; sweep_i=j; mss_i=-1; level=ph; extreme=l[j]; sweep_atr=a[j]; used_l=pl_idx; sweeps+=1
+                      elif bear and not bull:
+                          side=-1; sweep_i=j; mss_i=-1; level=pl; extreme=h[j]; sweep_atr=a[j]; used_h=ph_idx; sweeps+=1
+              return sig,ent,stop,sweeps,shifts,sweep_at
+          
+          @njit
+          def run(op,hi,lo,cl,fund,sig,ent,sl,r,n,arm,back,loss,trail,hard,cost,beg,end):
+              cash=1000.; peak=1000.; dd=0.; side=0; order=0; expires=0
+              ep=0.; qty=0.; before=0.; stop=0.; limit=0.; exit_next=False; rsi_exits=0; structure_exits=0; armed=False; exit_reason=0; take_exits=0; loss_exits=0; loss_count=0; arm_count=0
+              opened=0; closed=0; wins=0; gp=0.; gl=0.; liq=0
+              placed=0; missed=0; ignored=0; fees=0.; funding=0.; slip=0.
+              longs=0; shorts=0; fee=.0005*cost; skid=.0002*cost
+              for i in range(beg,end):
+                  fresh=False
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i]; cash+=fc; funding+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1; closed+=1; gl+=before; loss_count+=1; cash=0.; dd=1.; side=0; break
+                  if exit_next and side!=0:
+                      px=op[i]*(1-side*skid); f=qty*px*fee
+                      cash+=side*qty*(px-ep)-f; fees+=f; slip+=qty*abs(px-op[i])
+                      profit=cash-before; closed+=1; rsi_exits+=1
+                      if exit_reason==1: take_exits+=1
+                      elif exit_reason==2: loss_exits+=1
+                      if profit>0: wins+=1; gp+=profit
+                      elif profit<0: gl-=profit; loss_count+=1
+                      side=0
+                  exit_next=False
+                  if order!=0 and side==0:
+                      if i>=expires:
+                          missed+=1; order=0
+                      # Require penetration of limit by 1 bp, not mere touch.
+                      elif (order==1 and lo[i]<=limit*.9999) or (order==-1 and hi[i]>=limit*1.0001):
+                          side=order; order=0; fresh=True; ep=limit; before=cash; armed=False; exit_reason=0
+                          distance=abs(ep-stop)
+                          qty=min(cash*3/ep,cash*.01/(distance+ep*(2*fee+skid)))
+                          f=qty*ep*fee; cash-=f; fees+=f
+                          if hard==2: stop=ep+2*(stop-ep)
+                          opened+=1
+                          if side==1: longs+=1
+                          else: shorts+=1
+                  if side!=0:
+                      hit_s=hard>0 and ((side==1 and lo[i]<=stop) or (side==-1 and hi[i]>=stop))
+                      raw=0.
+                      if hit_s: raw=min(op[i],stop) if side==1 else max(op[i],stop)
+                      if raw>0:
+                          if cash+side*qty*(raw-ep)<=.005*qty*raw:
+                              liq+=1; closed+=1; gl+=before; loss_count+=1; cash=0.; dd=1.; side=0; break
+                          px=raw*(1-side*skid); f=qty*px*fee
+                          cash+=side*qty*(px-ep)-f; fees+=f; slip+=qty*abs(px-raw)
+                          profit=cash-before; closed+=1; structure_exits+=1
+                          if profit>0: wins+=1; gp+=profit
+                          elif profit<0: gl-=profit; loss_count+=1
+                          side=0
+                      else:
+                          worst=lo[i] if side==1 else hi[i]
+                          if cash+side*qty*(worst-ep)<=.005*qty*worst:
+                              liq+=1; closed+=1; gl+=before; loss_count+=1; cash=0.; dd=1.; side=0; break
+                  eq=cash+side*qty*(cl[i]-ep) if side!=0 else cash
+                  peak=max(peak,eq); dd=max(dd,1-eq/peak)
+                  if (i+1)%6==0:
+                      j=(i+1)//6-1
+                      if side!=0 and np.isfinite(r[j]):
+                          # Directional RSI: long uses RSI, short uses 100-RSI.
+                          q=r[j] if side==1 else 100-r[j]
+                          # Loss threshold always takes precedence; exit at next 5m open.
+                          if q<=loss:
+                              exit_next=True; exit_reason=2
+                          elif trail==0:
+                              if q>=arm: exit_next=True; exit_reason=1
+                          elif armed:
+                              if q<=back: exit_next=True; exit_reason=1
+                          elif q>=arm:
+                              armed=True; arm_count+=1
+                  if (i+1)%n==0:
+                      j=(i+1)//n-1
+                      if sig[j]!=0:
+                          if side==0 and order==0 and cash>0:
+                              order=sig[j]; limit=ent[j]; stop=sl[j]; expires=i+1+6*n; placed+=1
+                          else: ignored+=1
+              equity=0. if liq else (cash+side*qty*(cl[end-1]-ep) if side!=0 else cash)
+              return equity,dd,opened,closed,wins,gp,gl,liq,side!=0,placed,missed,ignored,order!=0,fees,funding,slip,longs,shorts,rsi_exits,structure_exits,take_exits,loss_exits,loss_count,arm_count
+          
+          def calc(n,sig,ent,sl,r,arm,back,loss,trail,hard,cost,beg,end):
+              z=run(op,hi,lo,cl,fund,sig,ent,sl,r,n,arm,back,loss,trail,hard,cost,beg,end)
+              return dict(zip(("equity","dd","opens","closes","wins","gross_profit","gross_loss","liquidations","open_end","orders","expired","ignored","pending_end","fees","funding","slippage","longs","shorts","rsi_exits","structure_exits","take_exits","loss_exits","loss_count","arm_count"),z))
+          def pf(z): return z["gross_profit"]/z["gross_loss"] if z["gross_loss"] else np.nan
+          def cagr(z,yrs): return (z["equity"]/1000)**(1/yrs)-1
+          
+          # B-series: frozen 30m baseline and bounded variants.
+          @njit
+          def prior_pivots(h,l,p):
+              ph=np.full(len(h),np.nan); pl=np.full(len(l),np.nan)
+              hh=np.nan; ll=np.nan
+              for j in range(len(h)):
+                  ph[j]=hh; pl[j]=ll
+                  if j>=2*p:
+                      k=j-p
+                      if h[k]>np.max(h[k-p:k]) and h[k]>np.max(h[k+1:j+1]): hh=h[k]
+                      if l[k]<np.min(l[k-p:k]) and l[k]<np.min(l[k+1:j+1]): ll=l[k]
+              return ph,pl
+          def bars(n):
+              o=op[::n]; c=cl[n-1::n]; h=hi.reshape(-1,n).max(axis=1); l=lo.reshape(-1,n).min(axis=1)
+              return o,h,l,c,atr(h,l,c),rsi(c)
+          o,h,l,c,a,r=bars(6)
+          o15,h15,l15,c15,a15,r15=bars(3)
+          macro=cl[47::48]; ma=ema(macro,150)
+          idx=(np.arange(1,len(c)+1)*6)//48-1
+          trend=np.zeros(len(c),np.int8); slope=np.zeros(len(c),np.int8)
+          ok=idx>=0; trend[ok]=np.where(macro[idx[ok]]>ma[idx[ok]],1,np.where(macro[idx[ok]]<ma[idx[ok]],-1,0))
+          ok=idx>=3; slope[ok]=np.where(ma[idx[ok]]>ma[idx[ok]-3],1,np.where(ma[idx[ok]]<ma[idx[ok]-3],-1,0))
+          bh=btc[:,2].reshape(-1,6).max(axis=1); bl=btc[:,3].reshape(-1,6).min(axis=1)
+          bph,bpl=prior_pivots(bh,bl,2)
+          @njit
+          def smt_filter(sig,sw,bh,bl,bph,bpl,lookback):
+              z=sig.copy()
+              for j in range(len(z)):
+                  if z[j]==0: continue
+                  k=sw[j]
+                  if k<lookback-1: z[j]=0; continue
+                  if z[j]==1:
+                      if not np.isfinite(bpl[k]) or np.min(bl[k-lookback+1:k+1])<bpl[k]: z[j]=0
+                  else:
+                      if not np.isfinite(bph[k]) or np.max(bh[k-lookback+1:k+1])>bph[k]: z[j]=0
+              return z
+          @njit
+          def resonance(sig,small,window):
+              z=sig.copy()
+              for j in range(len(z)):
+                  if z[j]==0: continue
+                  end=2*j+2
+                  if not np.any(small[max(0,end-window):end]==z[j]): z[j]=0
+              return z
+          # C05/06: a completed 30m setup arms a later lower-TF setup; one child per parent.
+          # Parent sweep stop remains the reference for position sizing and protection.
+          @njit
+          def refine(parent,ps,child,ce,lower_h,lower_l,ratio,wait):
+              out=np.zeros(len(child),np.int8); ent=np.zeros(len(child)); stop=np.zeros(len(child))
+              side=0; level=0.; deadline=-1
+              for j in range(len(child)):
+                  # Existing parent may be used only on strictly later lower-timeframe closes.
+                  if side!=0:
+                      if j>deadline or (side==1 and lower_l[j]<=level) or (side==-1 and lower_h[j]>=level):
+                          side=0
+                      elif child[j]==side and side*(ce[j]-level)>0:
+                          out[j]=side; ent[j]=ce[j]; stop[j]=level; side=0
+                  if (j+1)%ratio==0:
+                      k=(j+1)//ratio-1
+                      if parent[k]!=0:
+                          side=parent[k]; level=ps[k]; deadline=j+wait
+              return out,ent,stop
+          
+          def variants():
+              # family, label, RSI arm/back, SMT, trend, structure, FVG fraction, entry step, wait minutes
+              yield ("BASE","Original",70,60,0,0,0,0.,6,0)
+              yield ("BASE","B01",75,60,0,0,0,0.,6,0)
+              for smt in (1,3): yield ("BASE",f"B07-SMT{smt}",70,60,smt,0,0,0.,6,0)
+              for smt,back in itertools.product((1,3),(55,60)):
+                  yield ("C01",f"SMT{smt}-Back{back}",75,back,smt,0,0,0.,6,0)
+              for smt,trendmode in itertools.product((1,3),(1,2)):
+                  yield ("C02",f"SMT{smt}-Trend{trendmode}",75,60,smt,trendmode,0,0.,6,0)
+              for smt,struct in itertools.product((1,3),(1,2,3)):
+                  yield ("C03",f"SMT{smt}-Struct{struct}",70,60,smt,0,struct,0.,6,0)
+              for smt,frac in itertools.product((1,3),(.25,.5,.75)):
+                  yield ("C04",f"SMT{smt}-FVG{frac:g}",70,60,smt,0,0,frac,6,0)
+              for n,smt,arm,wait in itertools.product((1,3),(0,1,3),(70,75),(90,180)):
+                  yield ("C05" if n==1 else "C06",f"SMT{smt}-Arm{arm}-Wait{wait}",arm,60,smt,0,0,0.,n,wait)
+          
+          def make(smt,trendmode,struct,frac,n,wait,limit):
+              sig,ent,sl,sw,ms,at=setups(o[:limit],h[:limit],l[:limit],c[:limit],a[:limit],2,.05,6,.5,frac,struct)
+              if trendmode:
+                  keep=(sig==trend[:limit])
+                  if trendmode==2: keep=keep&(sig==slope[:limit])
+                  sig=np.where(keep,sig,0).astype(np.int8)
+              if smt: sig=smt_filter(sig,at,bh[:limit],bl[:limit],bph[:limit],bpl[:limit],smt)
+              if n!=6:
+                  so,sh,slw,sc,sa,sr=bars(n); length=limit*6//n
+                  child,ce,_,_,_,_=setups(so[:length],sh[:length],slw[:length],sc[:length],sa[:length],2,.05,6,.5,0.,0)
+                  sig,ent,sl=refine(sig,sl,child,ce,sh[:length],slw[:length],6//n,wait//(5*n))
+              return sig,ent,sl,sw,ms
+          
+          params=list(variants())
+          assert len(params)==48
+          if symbol=="BTCUSDT":
+              # Frozen transfer subset, no optimization on BTC.
+              params=[p for p in params if p[0]=="BASE" or (p[0]=="C01" and p[3]==60) or (p[0] in ("C05","C06") and p[4]==0 and p[2]==70 and p[-1]==180)]
+              assert len(params)==8
+          cut=years[6]//6
+          out=[]; annual=[]; cache={}
+          for family,param,arm,back,smt,trendmode,struct,frac,n,wait in params:
+              key=(smt,trendmode,struct,frac,n,wait)
+              if key not in cache:
+                  z=make(*key,cut); q=make(*key,10000)
+                  assert all(np.array_equal(x[:10000*6//n],y) for x,y in zip(z[:3],q[:3]))
+                  cache[key]=z
+              sig,ent,sl,sw,ms=cache[key]
+              for hard,cost in itertools.product((0,1,2),(1.,2.)):
+                  ident=f"{symbol}-{family}-{param}-Hard{hard}-C{cost:g}"
+                  def evaluate(beg,end):
+                      return calc(n,sig,ent,sl,r[:cut],arm,back,35,1,hard,cost,beg,end)
+                  z=evaluate(0,years[6])
+                  ys=[evaluate(years[j],years[j+1]) for j in range(6)]
+                  d=evaluate(0,years[3]); t=evaluate(years[3],years[6])
+                  for j,y in enumerate(ys): annual.append(dict(id=ident,year=2020+j,**y))
+                  out.append(dict(id=ident,family=family,param=param,arm=arm,back=back,smt=smt,trendmode=trendmode,struct=struct,frac=frac,n=n,wait=wait,hard=hard,cost=cost,fvg=int(np.count_nonzero(sig)),**z,cagr=cagr(z,6),pf=pf(z),yearly_opens=sum(y["opens"] for y in ys)/6,profitable_years=sum(y["equity"]>1000 for y in ys),annual_liquidations=sum(y["liquidations"] for y in ys),dev_cagr=cagr(d,3),dev_dd=d["dd"],dev_pf=pf(d),dev_opens=d["opens"],dev_liq=d["liquidations"],test_cagr=cagr(t,3),test_dd=t["dd"],test_pf=pf(t),test_opens=t["opens"],test_liq=t["liquidations"]))
+          df=pd.DataFrame(out); aa=pd.DataFrame(annual)
+          assert len(df)==len(params)*6 and len(aa)==len(df)*6 and df.id.is_unique
+          df["realized_payoff"]=np.where((df.wins>0)&(df.loss_count>0)&(df.gross_loss>0),(df.gross_profit/df.wins)/(df.gross_loss/df.loss_count),np.nan)
+          df["win_rate"]=np.where(df.closes>0,df.wins/df.closes,np.nan)
+          df.to_csv(f"{symbol}_grid.csv",index=False); aa.to_csv(f"{symbol}_annual.csv",index=False)
+          if symbol=="ETHUSDT":
+              expected={"Original":(.1165161931569556,.233438,397),"B01":(.151947,.275023,385),"B07-SMT1":(.109114,.184898,181),"B07-SMT3":(.106007,.154960,161)}
+              for name,(ec,ed,en) in expected.items():
+                  b=df[(df.family=="BASE")&(df.param==name)&(df.hard==0)&(df.cost==1)].iloc[0]
+                  assert abs(b.cagr-ec)<1e-5 and abs(b.dd-ed)<1e-5 and b.opens==en,(name,b.cagr,b.dd,b.opens)
+              print("BASELINE_REPRODUCED",len(expected))
+          metrics=["cagr","dd","pf","dev_cagr","dev_dd","dev_pf","dev_liq","test_cagr","test_dd","test_liq","liquidations","annual_liquidations"]
+          keys=["family","param","hard"]
+          j=df[df.cost==1].merge(df[df.cost==2][keys+metrics].rename(columns={k:"stress_"+k for k in metrics}),on=keys,validate="one_to_one")
+          safe=j[(j.liquidations==0)&(j.annual_liquidations==0)&(j.dev_liq==0)&(j.test_liq==0)&(j.stress_liquidations==0)&(j.stress_annual_liquidations==0)&(j.stress_dev_liq==0)&(j.stress_test_liq==0)]
+          passed=safe[(safe.cagr>=.30)&(safe.dd<=.20)&(safe.pf>=1.5)&(safe.yearly_opens>=100)&(safe.stress_cagr>0)]
+          cols=["id","cagr","dd","pf","yearly_opens","profitable_years","dev_cagr","test_cagr","stress_cagr","win_rate","realized_payoff","opens"]
+          print("PASS_COUNT",symbol,len(passed),"NORMAL_PROFIT",sum(j.cagr>0),"BOTH_COST_PROFIT",sum((safe.cagr>0)&(safe.stress_cagr>0)))
+          for family,g in j.groupby("family"):
+              print("FAMILY",symbol,family,"TOTAL",len(g),"PROFIT",sum(g.cagr>0))
+              print(g.sort_values("cagr",ascending=False)[cols].head(3).to_string(index=False))
+          print("TOP_CAGR",safe.sort_values("cagr",ascending=False)[cols].head(12).to_string(index=False))
+          print("TOP_RISK_CONTROLLED",safe[(safe.cagr>0)&(safe.dd<=.20)&(safe.stress_cagr>0)].sort_values("cagr",ascending=False)[cols].head(12).to_string(index=False))
+          print("TOP_FREQUENCY_PROFIT",safe[safe.cagr>0].sort_values("yearly_opens",ascending=False)[cols].head(12).to_string(index=False))
+          print("TOP_TARGETS",passed[cols].to_string(index=False))
+          # C07: matched stops, same structural reference position size.
+          pairs=df.merge(df[df.hard==0][["family","param","cost","cagr","dd","pf","yearly_opens"]],on=["family","param","cost"],suffixes=("","_pure"),validate="many_to_one")
+          for metric in ("cagr","dd","pf","yearly_opens"): pairs["delta_"+metric]=pairs[metric]-pairs[metric+"_pure"]
+          pairs.to_csv(f"{symbol}_paired_stops.csv",index=False)
+          for hard,g in pairs[pairs.cost==1].groupby("hard"):
+              print("C07",symbol,hard,"CAGR_IMPROVED",sum(g.delta_cagr>0),"DD_REDUCED",sum(g.delta_dd<0),"MEDIAN_DELTA_CAGR",g.delta_cagr.median())
+          elig=j[(j.dev_liq==0)&(j.stress_dev_liq==0)&(j.dev_opens>=60)&(j.dev_cagr>0)&(j.dev_dd>0)&(j.dev_dd<=.25)&(j.dev_pf>=1.1)&(j.stress_dev_cagr>0)].copy()
+          elig["score"]=elig.dev_cagr/elig.dev_dd
+          sel=elig.sort_values(["score","id"],ascending=[False,True]).groupby("family").head(1)
+          sel.to_csv(f"{symbol}_dev_selected.csv",index=False)
+          print("DEV_SELECTED",sel[cols].to_string(index=False))
+          # 2026 reused validation only. BTC transfer subset is evaluated in full without re-optimizing.
+          frozen=j if symbol=="BTCUSDT" else pd.concat([sel,j[j.family=="BASE"]]).drop_duplicates("id")
+          hold=[]
+          for row in frozen.itertuples():
+              sig,ent,sl,_,_=make(row.smt,row.trendmode,row.struct,row.frac,row.n,row.wait,len(c))
+              for cost in (1.,2.):
+                  z=calc(row.n,sig,ent,sl,r,row.arm,row.back,35,1,row.hard,cost,years[6],len(ts))
+                  hold.append(dict(id=row.id,cost=cost,return_10months=z["equity"]/1000-1,pf=pf(z),**z))
+          hold=pd.DataFrame(hold)
+          hold.to_csv(f"{symbol}_validation_2026.csv",index=False)
+          print("REUSED_VALIDATION_2026",hold[["id","cost","return_10months","dd","pf","opens","liquidations"]].to_string(index=False))
+          
+          PY
+          python -u backtest.py ETHUSDT
+          python -u backtest.py BTCUSDT
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xz-s01-c01-c08
+          path: |
+            *_grid.csv
+            *_annual.csv
+            *_dev_selected.csv
+            *_validation_2026.csv
+            *_paired_stops.csv
+            backtest.py
