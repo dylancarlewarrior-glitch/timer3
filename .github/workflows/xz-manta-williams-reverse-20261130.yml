@@ -1,0 +1,250 @@
+name: MANTA Williams percent R reverse engineering
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-manta-williams-reverse-20261130.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Test MANTA 4h Williams R hypotheses
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, itertools
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          base="https://data.binance.vision/data/futures/um"
+          asset="MANTAUSDT"
+          months=pd.period_range("2024-01","2026-10",freq="M").astype(str).tolist()
+          def get(item):
+              kind,m=item
+              if kind=="d": url=f"{base}/daily/klines/{asset}/5m/{asset}-5m-{m}.zip"
+              elif kind=="k": url=f"{base}/monthly/klines/{asset}/5m/{asset}-5m-{m}.zip"
+              else: url=f"{base}/monthly/fundingRate/{asset}/{asset}-fundingRate-{m}.zip"
+              for a in range(4):
+                  try:
+                      with urllib.request.urlopen(url,timeout=45) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z: df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      cols=[0,2] if kind=="f" else [0,1,2,3,4]
+                      return kind,df.iloc[:,cols].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                  except Exception as e:
+                      if a==3:
+                          if kind=="d": return kind,None
+                          raise
+                      time.sleep(2**a)
+          with ThreadPoolExecutor(max_workers=8) as p:
+              data=list(p.map(get,[("k",m) for m in months]+[("f",m) for m in months]))
+          k=np.concatenate([v for kind,v in data if kind=="k"]); f=np.concatenate([v for kind,v in data if kind=="f"])
+          def stamp(s): return int(pd.Timestamp(s,tz="UTC").timestamp()*1000)
+          start=stamp("2024-01-18 16:00"); end=stamp("2026-11-01")
+          k=k[(k[:,0]>=start)&(k[:,0]<end)]
+          ts=k[:,0].astype(np.int64)
+          assert np.array_equal(ts,np.arange(start,end,300000)), "5m candles missing or duplicate"
+          assert np.isfinite(k).all() and np.all(k[:,1:]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+          assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
+          f=f[(f[:,0]>=start)&(f[:,0]<end)]
+          fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
+          assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000
+          assert np.all((fi>=0)&(fi<len(ts))) and len(np.unique(fi))==len(fi)
+          assert len(fi)>0 and np.max(np.diff(fi))<=96 and fi[0]<=96 and len(ts)-fi[-1]<=97, "Funding gap"
+          fund=np.zeros(len(ts)); fund[fi]=f[:,1]
+          op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+          def aggregate(x):
+              return x[::48,1],x[:,2].reshape(-1,48).max(axis=1),x[:,3].reshape(-1,48).min(axis=1),x[47::48,4]
+          o,h,l,c=aggregate(k)
+          print("DATA",asset,len(ts),len(f),len(c),pd.to_datetime(ts[0],unit="ms",utc=True),pd.to_datetime(ts[-1],unit="ms",utc=True),flush=True)
+          @njit
+          def ema(x,n):
+              z=np.full(len(x),np.nan); z[n-1]=np.mean(x[:n])
+              for j in range(n,len(x)): z[j]=z[j-1]+2/(n+1)*(x[j]-z[j-1])
+              return z
+          @njit
+          def wr(h,l,c,n):
+              z=np.full(len(c),np.nan)
+              for j in range(n-1,len(c)):
+                  hh=np.max(h[j-n+1:j+1]); ll=np.min(l[j-n+1:j+1])
+                  z[j]=-100*(hh-c[j])/(hh-ll) if hh>ll else -50
+              return z
+          @njit
+          def flags(w,c,e7,e25,entry,exitmode,filtermode,direction):
+              # Output entry and exit masks from completed 4h bars.
+              en=np.zeros(len(w),np.int8); xl=np.zeros(len(w),np.int8); xs=np.zeros(len(w),np.int8)
+              for j in range(1,len(w)):
+                  a=w[j-1]; b=w[j]
+                  if not np.isfinite(a) or not np.isfinite(b): continue
+                  up80=a<=-80 and b>-80; down20=a>=-20 and b<-20
+                  down80=a>-80 and b<=-80; up20=a<-20 and b>=-20
+                  le=up80 if entry==0 else down80
+                  se=down20 if entry==0 else up20
+                  if filtermode==1:
+                      le=le and e7[j]>e25[j]; se=se and e7[j]<e25[j]
+                  elif filtermode==2:
+                      le=le and c[j]>e25[j]; se=se and c[j]<e25[j]
+                  if le and not se and direction!=2: en[j]=1
+                  if se and not le and direction!=1: en[j]=-1
+                  if exitmode==0: xl[j]=down20; xs[j]=up80
+                  elif exitmode==1: xl[j]=up20; xs[j]=down80
+                  elif exitmode==2: xl[j]=a<-50 and b>=-50; xs[j]=a>-50 and b<=-50
+                  else:
+                      # Same-side extreme failure; opposite extreme reversal also exits.
+                      xl[j]=down20 or down80
+                      xs[j]=up80 or up20
+              return en,xl,xs
+          
+          @njit
+          def engine(op,hi,lo,cl,fund,en,xl,xs,rev,lev,cost,beg,end):
+              cash=1000.; peak=cash; dd=0.; side=0; qty=0.; ep=0.; before=0.
+              opened=0; closed=0; wins=0; losses=0; gp=0.; gl=0.; liq=0; fees=0.; funding=0.; slip=0.; longs=0; shorts=0
+              fee=.0005*cost; skid=.0002*cost
+              for i in range(beg,end):
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i]; cash+=fc; funding+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1; closed+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  # Execute previous completed 4h signal, never at its close.
+                  if i%48==0 and i>beg:
+                      j=i//48-1
+                      old=side
+                      if (side==1 and xl[j]) or (side==-1 and xs[j]):
+                          px=op[i]*(1-side*skid); ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff; fees+=ff; slip+=qty*abs(px-op[i])
+                          profit=cash-before; closed+=1
+                          if profit>0: wins+=1; gp+=profit
+                          elif profit<0: losses+=1; gl-=profit
+                          side=0
+                      if side==0 and cash>0 and en[j]!=0 and (old==0 or (rev==1 and en[j]==-old)):
+                          side=en[j]; before=cash; ep=op[i]*(1+side*skid)
+                          qty=cash*lev/ep; ff=qty*ep*fee; cash-=ff; fees+=ff; slip+=qty*abs(ep-op[i])
+                          opened+=1
+                          if side==1: longs+=1
+                          else: shorts+=1
+                  if side!=0:
+                      worst=lo[i] if side==1 else hi[i]
+                      if cash+side*qty*(worst-ep)<=.005*qty*worst:
+                          liq+=1; closed+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  eq=cash+side*qty*(cl[i]-ep) if side!=0 else cash
+                  peak=max(peak,eq); dd=max(dd,1-eq/peak)
+              equity=cash+side*qty*(cl[end-1]-ep) if side!=0 else cash
+              return equity,dd,opened,closed,wins,losses,gp,gl,liq,fees,funding,slip,longs,shorts,side!=0
+          def evaluate(signals,rev,lev,cost,beg,end):
+              z=engine(op,hi,lo,cl,fund,*signals,rev,lev,cost,beg,end)
+              d=dict(zip(("equity","dd","opens","closes","wins","losses","gross_profit","gross_loss","liquidations","fees","funding","slippage","longs","shorts","open_end"),z))
+              d["return"]=d["equity"]/1000-1
+              d["cagr"]=(d["equity"]/1000)**(365.25*288/(end-beg))-1
+              d["pf"]=d["gross_profit"]/d["gross_loss"] if d["gross_loss"]>0 else np.nan
+              d["payoff"]=(d["gross_profit"]/d["wins"])/(d["gross_loss"]/d["losses"]) if d["wins"] and d["losses"] else np.nan
+              d["win_rate"]=d["wins"]/d["closes"] if d["closes"] else np.nan
+              d["annual_opens"]=d["opens"]*365.25*288/(end-beg)
+              return d
+          
+          # Optional November bars for signal fingerprinting ONLY; do not invent missing funding or PnL.
+          nov=pd.date_range("2026-11-01","2026-11-29",freq="D").strftime("%Y-%m-%d").tolist()
+          with ThreadPoolExecutor(max_workers=8) as p: nd=list(p.map(get,[("d",m) for m in nov]))
+          nov_ok=all(v is not None for _,v in nd)
+          if nov_ok:
+              nk=np.concatenate([v for _,v in nd])
+              nov_ok=np.array_equal(nk[:,0].astype(np.int64),np.arange(end,stamp("2026-11-30"),300000)) and np.isfinite(nk).all() and np.all(nk[:,1:]>0)
+          if nov_ok: ko=np.concatenate([k,nk])
+          else: ko=k
+          _,hh,ll,cc=aggregate(ko)
+          e7=ema(cc,7); e25=ema(cc,25)
+          # Public homepage snapshot: all five are LONG entries/exits, not full trade history.
+          refs=[("L","2026-11-21 00:00",.03955),("XL","2026-11-23 08:00",.03982),("L","2026-11-24 08:00",.03897),("XL","2026-11-26 12:00",.0363),("L","2026-11-28 00:00",.03444)]
+          # The webpage may render times in a different timezone. Test offset as a separate diagnostic, not a trading parameter.
+          def events(signals,rev):
+              en,xl,xs=signals; side=0; ev=[]
+              for j in range(len(en)-1):
+                  old=side
+                  t=start+(j+1)*14400000; price=ko[(j+1)*48,1]
+                  if (side==1 and xl[j]) or (side==-1 and xs[j]):
+                      ev.append(("XL" if side==1 else "XS",t,price)); side=0
+                  if side==0 and en[j]!=0 and (old==0 or (rev and en[j]==-old)):
+                      side=en[j]; ev.append(("L" if side==1 else "S",t,price))
+              return ev
+          def match(ev):
+              if not nov_ok: return 0,np.nan,0,np.nan
+              ix={(a,t):p for a,t,p in ev}; scores=[]
+              for offset in (0,-12,-8,-4,4,8,12):
+                  ds=[]
+                  for a,t,p in refs:
+                      q=ix.get((a,stamp(t)+offset*3600000))
+                      if q is not None: ds.append(abs(q/p-1))
+                  scores.append((len(ds),float(np.mean(ds)) if ds else np.inf,offset))
+              best=sorted(scores,key=lambda x:(-x[0],x[1],abs(x[2])))[0]
+              return scores[0][0],scores[0][1],best[0],best[1],best[2]
+          if not nov_ok: print("NOVEMBER_FINGERPRINT_UNAVAILABLE",flush=True)
+          periods=[("2024_partial",0,np.searchsorted(ts,stamp("2025-01-01"))),("2025",np.searchsorted(ts,stamp("2025-01-01")),np.searchsorted(ts,stamp("2026-01-01"))),("2026_Jan_Oct",np.searchsorted(ts,stamp("2026-01-01")),len(ts))]
+          out=[]; annual=[]; fingerprints=[]; traces=[]
+          for length in (7,9,10,14,18,20,21,28):
+              w=wr(hh,ll,cc,length)
+              for entry,exitmode,filtermode,direction,rev in itertools.product((0,1),(0,1,2,3),(0,1,2),(0,1,2),(0,1)):
+                  # No same-close reversal possible in single-direction modes.
+                  if direction!=0 and rev==1: continue
+                  if length==14 and entry==0 and exitmode==0 and filtermode==0 and direction==0 and rev==1:
+                      assert np.all((w[np.isfinite(w)]>=-100.000001)&(w[np.isfinite(w)]<=.000001))
+                  name=f"W{length}-E{entry}-X{exitmode}-F{filtermode}-D{direction}-R{rev}"
+                  sig=flags(w,cc,e7,e25,entry,exitmode,filtermode,direction)
+                  q=flags(wr(hh[:1000],ll[:1000],cc[:1000],length),cc[:1000],ema(cc[:1000],7),ema(cc[:1000],25),entry,exitmode,filtermode,direction)
+                  assert all(np.array_equal(a[:1000],b) for a,b in zip(sig,q))
+                  ev=events(sig,rev)
+                  exact,err,best,berr,offset=match(ev) if nov_ok else (0,np.nan,0,np.nan,0)
+                  fingerprints.append(dict(key=name,length=length,entry=entry,exitmode=exitmode,filtermode=filtermode,direction=direction,reverse=rev,exact_matches=exact,mean_price_error=err,offset_matches=best,offset_price_error=berr,offset_hours=offset,november_available=nov_ok))
+                  if exact>=3 or best>=4:
+                      for a,t,p in ev:
+                          if t>=end: traces.append(dict(key=name,event=a,time_utc=pd.to_datetime(t,unit="ms",utc=True),raw_open=p))
+                  sig=tuple(a[:len(c)] for a in sig)
+                  for lev,cost in itertools.product((1.,3.,5.,10.),(1.,2.)):
+                      ident=f"{name}-L{lev:g}-C{cost:g}"
+                      z=evaluate(sig,rev,lev,cost,0,len(ts))
+                      ys=[evaluate(sig,rev,lev,cost,a,b) for _,a,b in periods]
+                      for (period,_,_),y in zip(periods,ys): annual.append(dict(id=ident,period=period,**y))
+                      out.append(dict(id=ident,key=name,length=length,entry=entry,exitmode=exitmode,filtermode=filtermode,direction=direction,reverse=rev,lev=lev,cost=cost,**z,profitable_periods=sum(y["return"]>0 for y in ys),period_liq=sum(y["liquidations"] for y in ys),dev_return=ys[0]["return"],test2025_return=ys[1]["return"],test2026_return=ys[2]["return"]))
+              print("LENGTH_COMPLETE",length,len(out),flush=True)
+          df=pd.DataFrame(out); aa=pd.DataFrame(annual); fp=pd.DataFrame(fingerprints)
+          assert len(fp)==768 and len(df)==6144 and len(aa)==18432 and df.id.is_unique
+          df.to_csv("grid.csv",index=False); aa.to_csv("annual.csv",index=False); fp.to_csv("fingerprints.csv",index=False)
+          pd.DataFrame(traces,columns=["key","event","time_utc","raw_open"]).to_csv("matched_november_signals.csv",index=False)
+          metrics=["cagr","dd","pf","return","liquidations","period_liq","test2025_return","test2026_return"]
+          j=df[df.cost==1].merge(df[df.cost==2][["key","lev"]+metrics].rename(columns={x:"stress_"+x for x in metrics}),on=["key","lev"],validate="one_to_one").merge(fp[["key","exact_matches","offset_matches","offset_hours","mean_price_error","offset_price_error"]],on="key",validate="many_to_one")
+          safe=j[(j.liquidations==0)&(j.period_liq==0)&(j.stress_liquidations==0)&(j.stress_period_liq==0)]
+          passed=safe[(safe.cagr>=.30)&(safe.dd<=.20)&(safe.pf>=1.5)&(safe.annual_opens>=100)&(safe.stress_cagr>0)]
+          cols=["id","cagr","dd","pf","annual_opens","win_rate","payoff","profitable_periods","dev_return","test2025_return","test2026_return","stress_cagr","exact_matches","offset_matches"]
+          print("NORMAL_PROFIT",sum(j.cagr>0),"BOTH_COST_PROFIT",sum((safe.cagr>0)&(safe.stress_cagr>0)),"PASS_COUNT",len(passed))
+          print("FINGERPRINT_TOP",fp.sort_values(["exact_matches","mean_price_error","offset_matches","offset_price_error"],ascending=[False,True,False,True]).head(15).to_string(index=False))
+          print("BASELINE",j[(j.length==14)&(j.entry==0)&(j.exitmode==0)&(j.filtermode==0)&(j.direction==0)&(j.reverse==1)][cols].to_string(index=False))
+          print("TOP_CAGR",safe.sort_values("cagr",ascending=False)[cols].head(15).to_string(index=False))
+          print("TOP_RISK_CONTROLLED",safe[(safe.dd<=.20)&(safe.stress_cagr>0)].sort_values("cagr",ascending=False)[cols].head(15).to_string(index=False))
+          print("TOP_MATCHED",safe[safe.exact_matches>=3].sort_values(["exact_matches","mean_price_error","lev"],ascending=[False,True,True])[cols].head(20).to_string(index=False))
+          print("TOP_TARGETS",passed[cols].head(20).to_string(index=False))
+          # Development-only selection, using 2024 independent period normal-cost metrics.
+          dev=aa[aa.period=="2024_partial"][["id","dd","pf","annual_opens","liquidations","cagr"]].rename(columns={x:"dev_"+x for x in ("dd","pf","annual_opens","liquidations","cagr")})
+          sel=j.merge(dev,on="id",validate="one_to_one")
+          sel=sel[(sel.dev_liquidations==0)&(sel.dev_dd>0)&(sel.dev_dd<=.30)&(sel.dev_pf>=1.1)&(sel.dev_annual_opens>=60)&(sel.dev_cagr>0)].copy()
+          sel["score"]=sel.dev_cagr/sel.dev_dd
+          sel=sel.sort_values(["score","id"],ascending=[False,True]).groupby("lev").head(1)
+          sel.to_csv("dev_selected.csv",index=False)
+          print("DEV_SELECTED",sel[cols].to_string(index=False))
+          
+          PY
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xz-manta-williams-reverse
+          path: |
+            grid.csv
+            annual.csv
+            fingerprints.csv
+            matched_november_signals.csv
+            dev_selected.csv
+            backtest.py
