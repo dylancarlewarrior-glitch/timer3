@@ -1,0 +1,136 @@
+name: EMA20 3m isolated ETH experiment
+on:
+  push:
+    branches: ['research/eth-annual-backtest']
+    paths: ['.github/workflows/eth-ema20-3m.yml']
+permissions:
+  contents: read
+jobs:
+  annual:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        year: [2020,2021,2022,2023,2024,2025,2026]
+    steps:
+      - name: Download genuine 3m futures candles and funding, simulate annual strategy
+        env:
+          YEAR: ${{ matrix.year }}
+        run: |
+          python - <<'PY'
+          import csv,datetime as dt,io,urllib.request,zipfile,time,os,json,math
+          from concurrent.futures import ThreadPoolExecutor
+          y=int(os.environ['YEAR']); U=dt.timezone.utc
+          def stamp(y,m=1,d=1): return int(dt.datetime(y,m,d,tzinfo=U).timestamp()*1000)
+          start=stamp(y); end=stamp(2026,11) if y==2026 else stamp(y+1)
+          warm=stamp(y-1,10) if y>2020 else start
+          step=180000
+          def months(a,b):
+              d=dt.datetime.fromtimestamp(a/1000,U)
+              while d.timestamp()*1000<b:
+                  yield d.strftime('%Y-%m')
+                  d=d.replace(year=d.year+(d.month==12),month=d.month%12+1)
+          def fetch(item):
+              kind,tag=item
+              folder='klines/ETHUSDT/3m' if kind=='bars' else 'fundingRate/ETHUSDT'
+              name='ETHUSDT-3m' if kind=='bars' else 'ETHUSDT-fundingRate'
+              url=f'https://data.binance.vision/data/futures/um/monthly/{folder}/{name}-{tag}.zip'
+              for attempt in range(3):
+                  try:
+                      with urllib.request.urlopen(url,timeout=40) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                          assert z.testzip() is None
+                          rows=[]
+                          with z.open(z.namelist()[0]) as f:
+                              for r in csv.reader(io.TextIOWrapper(f,encoding='utf-8-sig')):
+                                  if not r or not r[0].strip().isdigit(): continue
+                                  t=int(r[0]);t=t//1000 if t>10**14 else t
+                                  if kind=='bars':
+                                      o,h,l,c=map(float,r[1:5])
+                                      assert 0<l<=min(o,c)<=max(o,c)<=h
+                                      rows.append((t,o,h,l,c))
+                                  else:
+                                      tt=round(t/28800000)*28800000
+                                      rate=float(r[-1]);assert abs(tt-t)<=50 and math.isfinite(rate) and abs(rate)<.1
+                                      rows.append((tt,rate))
+                          return kind,rows
+                  except Exception as ex:
+                      if attempt==2: raise RuntimeError(f'{url}: {ex}')
+                      time.sleep(attempt+1)
+          tasks=[('bars',t) for t in months(warm,end)]+[('fund',t) for t in months(start,end)]
+          with ThreadPoolExecutor(max_workers=8) as p: batches=list(p.map(fetch,tasks))
+          bars=sorted(r for k,b in batches if k=='bars' for r in b)
+          fr=sorted(r for k,b in batches if k=='fund' for r in b)
+          assert len(bars)==(end-warm)//step and all(r[0]==warm+i*step for i,r in enumerate(bars))
+          assert len(fr)==(end-start)//28800000 and all(r[0]==start+i*28800000 for i,r in enumerate(fr))
+          fund=dict(fr)
+          # EMA20 SMA seed; RSI14 and ATR14 Wilder seed; completed 4H close EMA20.
+          ema=math.nan;ema4=math.nan;sum20=0.;sum4=0.;n4=0;c4=math.nan;ag=al=atr=0.;prev=math.nan
+          signals=[]
+          for i,(t,o,h,l,c) in enumerate(bars):
+              if i<20:
+                  sum20+=c
+                  if i==19: ema=sum20/20
+              else: ema+=(c-ema)*2/21
+              if i:
+                  g=max(c-prev,0);loss=max(prev-c,0);tr=max(h-l,abs(h-prev),abs(l-prev))
+                  if i<=14:
+                      ag+=g;al+=loss;atr+=tr
+                      if i==14: ag/=14;al/=14;atr/=14
+                  else: ag=(ag*13+g)/14;al=(al*13+loss)/14;atr=(atr*13+tr)/14
+              prev=c
+              rsi=math.nan if i<14 else 100 if al==0 else 100-100/(1+ag/al)
+              if (t+step)%14400000==0:
+                  c4=c;n4+=1
+                  if n4<=20:
+                      sum4+=c4
+                      if n4==20: ema4=sum4/20
+                  else: ema4+=(c4-ema4)*2/21
+              signals.append((ema,rsi,atr,c4,ema4))
+          first=(start-warm)//step
+          def run(lev):
+              cash=1000.;q=0.;side=0;entry=0.;pending=0;stop=math.nan;risk=0.;best=0.;wrong=0;signalatr=0.;peak=1000.;dd=0.;entries=0;closed=0;wins=0;liq=False;fundpaid=0.;entryfee=0.;tradefund=0.;fees=0.;slip=.0002;fee=.0005
+              def close(p):
+                  nonlocal cash,q,side,wrong,closed,wins,fees,stop
+                  px=p*(1-side*slip);outfee=q*px*fee;pnl=side*q*(px-entry)
+                  cash+=pnl-outfee;fees+=outfee
+                  closed+=1;wins+=pnl-outfee-entryfee-tradefund>0
+                  q=0.;side=0;wrong=0;stop=math.nan
+              def lp():
+                  return (entry-cash/q)/.995 if side==1 else (entry+cash/q)/1.005
+              for i in range(first,len(bars)):
+                  t,o,h,l,c=bars[i];e,r,a,c4,e4=signals[i]
+                  if side and t in fund:
+                      f=side*q*o*fund[t];cash-=f;fundpaid+=f;tradefund+=f
+                  if side and side*(o-lp())<=0:
+                      liq=True;cash=0.;side=0;dd=1.;break
+                  if pending==2 and side: close(o)
+                  elif pending in (-1,1) and not side and cash>0:
+                      side=pending;entry=o*(1+side*slip);q=cash*lev/entry;entryfee=q*entry*fee;cash-=entryfee;fees+=entryfee;tradefund=0.;entries+=1
+                      risk=4*signalatr;stop=entry-side*risk;best=entry;wrong=0
+                  pending=0
+                  if side:
+                      bad=l if side==1 else h;liqp=lp();sh=side*(bad-stop)<=0;lh=side*(bad-liqp)<=0
+                      if sh and (not lh or side*(stop-liqp)>0):
+                          p=o if side*(o-stop)<=0 else stop
+                          if side*(p*(1-side*slip)-liqp)<=0:
+                              liq=True;cash=0.;side=0;dd=1.;break
+                          close(p)
+                      elif lh: liq=True;cash=0.;side=0;dd=1.;break
+                  if side:
+                      best=max(best,h) if side==1 else min(best,l)
+                      if side*(best-entry)>=risk:
+                          candidate=best-side*2*a;stop=max(stop,candidate) if side==1 else min(stop,candidate)
+                      wrong=wrong+1 if side*(c-e)<0 else 0
+                      if wrong>=2 or (r>=75 if side==1 else r<=25):pending=2
+                  elif cash>0 and all(map(math.isfinite,(e,r,a,c4,e4))) and a>0:
+                      if c>e and c4>e4 and r<31:pending=1
+                      elif c<e and c4<e4 and r>69:pending=-1
+                      if pending:signalatr=a
+                  eq=cash+(side*q*(c-entry) if side else 0)
+                  peak=max(peak,eq);dd=max(dd,1-eq/peak)
+              final=cash+(side*q*(bars[-1][4]-entry) if side else 0)
+              return dict(lev=lev,final=round(final,8),dd=round(dd*100,4),entries=entries,closed=closed,wins=wins,liq=liq,open=side,funding=round(fundpaid,4),fees=round(fees,4))
+          print('RESULT:'+json.dumps(dict(year=y,bars=len(bars)-first,warmup=first,funding=len(fr),results=[run(k) for k in range(1,6)]),separators=(',',':')),flush=True)
+          PY
