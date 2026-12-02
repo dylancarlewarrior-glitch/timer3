@@ -1,0 +1,220 @@
+name: ETH EMA200 MACD 30m 1h 2h
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-eth-ema200-macd-20261202.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Test EMA200 trend and MACD exits
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, itertools, json
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          months=pd.period_range("2020-01","2026-10",freq="M").astype(str).tolist()
+          def download(item):
+              kind,m=item
+              path=(f"klines/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}/5m/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}-5m-{m}.zip" if kind in ("k","b") else f"fundingRate/ETHUSDT/ETHUSDT-fundingRate-{m}.zip")
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=50) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z: df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      if kind in ("k","b"):
+                          a=df.iloc[:,[0,1,2,3,4,5,7]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                          return kind,m,a
+                      a=df.iloc[:,[0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                      return kind,m,a
+                  except Exception:
+                      if attempt==3: raise
+                      time.sleep(2**attempt)
+          with ThreadPoolExecutor(max_workers=8) as p:
+              rows=list(p.map(download,[("k",m) for m in months]+[("f",m) for m in months]))
+          k=np.concatenate([a for kind,m,a in rows if kind=="k"])
+          f=np.concatenate([a for kind,m,a in rows if kind=="f"])
+          ts=k[:,0].astype(np.int64)
+          start=int(pd.Timestamp("2020-01-01",tz="UTC").timestamp()*1000)
+          end=int(pd.Timestamp("2026-11-01",tz="UTC").timestamp()*1000)
+          assert np.array_equal(ts,np.arange(start,end,300000)), "Missing, duplicate, or misordered 5m bars"
+          assert np.all(k[:,1:5]>0) and np.all(k[:,5:]>=0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+          assert len(f)>0 and np.all(np.diff(f[:,0])>0) and np.isfinite(f).all()
+          # Funding timestamps occasionally differ by a few ms: map to nearest preceding 5m open; reject large drift.
+          fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
+          assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000
+          assert np.all((fi>=0)&(fi<len(ts))) and len(np.unique(fi))==len(fi)
+          assert np.max(np.diff(fi))<=96 and fi[0]<=96 and len(ts)-fi[-1]<=97, "Funding coverage gap"
+          fund=np.zeros(len(ts)); fund[fi]=f[:,1]
+          op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+          years=np.array([np.searchsorted(ts,int(pd.Timestamp(f"{y}-01-01",tz="UTC").timestamp()*1000)) for y in range(2020,2027)])
+          print("DATA",len(ts),len(f),flush=True)
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def rsi(x):
+              a=np.full(len(x),np.nan); g=0.; l=0.
+              for i in range(1,15):
+                  d=x[i]-x[i-1]; g+=max(d,0)/14; l+=max(-d,0)/14
+              for i in range(14,len(x)):
+                  if i>14:
+                      d=x[i]-x[i-1]; g=(g*13+max(d,0))/14; l=(l*13+max(-d,0))/14
+                  a[i]=100*g/(g+l) if g+l>0 else 50
+              return a
+          @njit
+          def atr(h,l,c):
+              a=np.full(len(c),np.nan); tr=np.empty(len(c)); tr[0]=h[0]-l[0]
+              for i in range(1,len(c)): tr[i]=max(h[i]-l[i],abs(h[i]-c[i-1]),abs(l[i]-c[i-1]))
+              a[13]=np.mean(tr[:14])
+              for i in range(14,len(c)): a[i]=(13*a[i-1]+tr[i])/14
+              return a
+          
+          
+          @njit
+          def macd(c):
+              d=ema(c,12)-ema(c,26)
+              signal=np.full(len(c),np.nan)
+              signal[25:]=ema(d[25:],9)
+              return d,signal,d-signal
+          
+          @njit
+          def masks(c,m,d,g):
+              trend=np.zeros(len(c),np.int8); cross=np.zeros(len(c),np.int8); mx=np.zeros(len(c),np.int8)
+              for j in range(1,len(c)):
+                  if not np.isfinite(m[j]) or not np.isfinite(g[j]) or not np.isfinite(g[j-1]): continue
+                  trend[j]=1 if c[j]>m[j] else (-1 if c[j]<m[j] else 0)
+                  if np.isfinite(m[j-1]):
+                      if c[j]>m[j] and c[j-1]<=m[j-1]: cross[j]=1
+                      elif c[j]<m[j] and c[j-1]>=m[j-1]: cross[j]=-1
+                  if g[j]>0 and g[j-1]<=0: mx[j]=1
+                  elif g[j]<0 and g[j-1]>=0: mx[j]=-1
+              return trend,cross,mx
+          
+          @njit
+          def run(op,hi,lo,cl,fund,trend,cross,mx,d,g,n,entry,exitmode,lev,cost,beg,end):
+              cash=1000.; peak=cash; dd=0.; side=0; qty=0.; ep=0.; before=0.
+              opens=0; closes=0; wins=0; losses=0; gp=0.; gl=0.; liq=0; fees=0.; funding=0.; slip=0.; longs=0; shorts=0
+              take=0; losing=0; fee=.0005*cost; skid=.0002*cost
+              for i in range(beg,end):
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i]; cash+=fc; funding+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  if i%n==0 and i>beg:
+                      j=i//n-1
+                      old=side
+                      if side!=0:
+                          # Exit modes: opposite MACD cross/state; DIF zero line; first/two histogram contractions after positive momentum.
+                          close_now=False
+                          if exitmode==0: close_now=side*g[j]<=0
+                          elif exitmode==1: close_now=side*d[j]<=0
+                          elif exitmode==2:
+                              close_now=side*g[j]<=0 or (j>=1 and side*g[j-1]>0 and side*g[j]<side*g[j-1])
+                          else:
+                              close_now=side*g[j]<=0 or (j>=2 and side*g[j-2]>0 and side*g[j]<side*g[j-1] and side*g[j-1]<side*g[j-2])
+                          if close_now:
+                              px=op[i]*(1-side*skid); ff=qty*px*fee
+                              cash+=side*qty*(px-ep)-ff; fees+=ff; slip+=qty*abs(px-op[i])
+                              pnl=cash-before; closes+=1
+                              if pnl>0: wins+=1; gp+=pnl; take+=1
+                              elif pnl<0: losses+=1; gl-=pnl; losing+=1
+                              side=0
+                      if old==0 and side==0 and cash>0 and trend[j]!=0:
+                          direction=trend[j]
+                          # A: EMA regime, enter on first eligible close when flat.
+                          # B: EMA crossover; C: MACD crossover in EMA direction.
+                          # D: EMA regime plus same-direction MACD histogram.
+                          ok=entry==0 or (entry==1 and cross[j]==direction) or (entry==2 and mx[j]==direction) or (entry==3 and direction*g[j]>0)
+                          if ok:
+                              side=direction; before=cash; ep=op[i]*(1+side*skid); qty=cash*lev/ep
+                              ff=qty*ep*fee; cash-=ff; fees+=ff; slip+=qty*abs(ep-op[i]); opens+=1
+                              if side==1: longs+=1
+                              else: shorts+=1
+                  if side!=0:
+                      worst=lo[i] if side==1 else hi[i]
+                      if cash+side*qty*(worst-ep)<=.005*qty*worst:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  eq=cash+side*qty*(cl[i]-ep) if side!=0 else cash
+                  peak=max(peak,eq); dd=max(dd,1-eq/peak)
+              equity=cash+side*qty*(cl[end-1]-ep) if side!=0 else cash
+              return equity,dd,opens,closes,wins,losses,gp,gl,liq,fees,funding,slip,longs,shorts,side!=0,take,losing
+          
+          def calc(n,arrays,entry,exitmode,lev,cost,beg,end):
+              z=run(op,hi,lo,cl,fund,*arrays,n,entry,exitmode,lev,cost,beg,end)
+              a=dict(zip(("equity","dd","opens","closes","wins","losses","gross_profit","gross_loss","liquidations","fees","funding","slippage","longs","shorts","open_end","profitable_exits","losing_exits"),z))
+              dur=(end-beg)/(288*365.25)
+              a["return"]=a["equity"]/1000-1
+              a["cagr"]=(a["equity"]/1000)**(1/dur)-1
+              a["pf"]=a["gross_profit"]/a["gross_loss"] if a["gross_loss"] else np.nan
+              a["payoff"]=(a["gross_profit"]/a["wins"])/(a["gross_loss"]/a["losses"]) if a["wins"] and a["losses"] else np.nan
+              a["win_rate"]=a["wins"]/a["closes"] if a["closes"] else np.nan
+              a["annual_opens"]=a["opens"]/dur
+              return a
+          
+          # Keep 2026 separate from the six complete years; all data previously available.
+          periods=[(str(2020+j),years[j],years[j+1]) for j in range(6)]+[("2026_Jan_Oct",years[6],len(ts))]
+          out=[]; annual=[]
+          for n in (6,12,24):
+              c=cl[n-1::n]; m=ema(c,200); d,sig,g=macd(c)
+              trend,cross,mx=masks(c,m,d,g)
+              arrays=(trend,cross,mx,d,g)
+              dc,sc,gc=macd(c[:1000]); mc=ema(c[:1000],200)
+              check=(*masks(c[:1000],mc,dc,gc),dc,gc)
+              assert all(np.array_equal(x[:1000],y,equal_nan=True) for x,y in zip(arrays,check))
+              for entry,exitmode,lev,cost in itertools.product(range(4),range(4),(1.,2.),(1.,2.)):
+                  key=f"{n*5}m-E{entry}-X{exitmode}-L{lev:g}"
+                  ident=f"{key}-C{cost:g}"
+                  def evaluate(b,e): return calc(n,arrays,entry,exitmode,lev,cost,b,e)
+                  z=evaluate(0,years[6]); ys=[evaluate(b,e) for _,b,e in periods]
+                  dev=evaluate(0,years[3]); test=evaluate(years[3],years[6])
+                  for (year,_,_),y in zip(periods,ys): annual.append(dict(id=ident,year=year,**y))
+                  out.append(dict(id=ident,key=key,minutes=n*5,entry=entry,exitmode=exitmode,lev=lev,cost=cost,**z,yearly_opens=sum(y["opens"] for y in ys[:6])/6,profitable_years=sum(y["equity"]>1000 for y in ys[:6]),period_liq=sum(y["liquidations"] for y in ys),dev_cagr=dev["cagr"],dev_dd=dev["dd"],dev_pf=dev["pf"],dev_opens=dev["opens"],dev_liq=dev["liquidations"],test_cagr=test["cagr"],test_dd=test["dd"],test_liq=test["liquidations"],return2026=ys[6]["return"],dd2026=ys[6]["dd"],opens2026=ys[6]["opens"]))
+              print("TIMEFRAME_COMPLETE",n*5,len(out),flush=True)
+          df=pd.DataFrame(out); aa=pd.DataFrame(annual)
+          assert len(df)==192 and len(aa)==1344 and df.id.is_unique
+          df.to_csv("grid.csv",index=False); aa.to_csv("annual.csv",index=False)
+          metrics=["cagr","dd","pf","liquidations","period_liq","dev_liq","test_liq","dev_cagr","return2026"]
+          j=df[df.cost==1].merge(df[df.cost==2][["key"]+metrics].rename(columns={x:"stress_"+x for x in metrics}),on="key",validate="one_to_one")
+          safe=j[(j.liquidations==0)&(j.period_liq==0)&(j.dev_liq==0)&(j.test_liq==0)&(j.stress_liquidations==0)&(j.stress_period_liq==0)&(j.stress_dev_liq==0)&(j.stress_test_liq==0)]
+          passed=safe[(safe.cagr>=.30)&(safe.dd<=.20)&(safe.pf>=1.5)&(safe.yearly_opens>=100)&(safe.stress_cagr>0)]
+          cols=["id","equity","cagr","dd","pf","yearly_opens","win_rate","payoff","profitable_years","dev_cagr","test_cagr","return2026","stress_cagr","stress_return2026","liquidations","period_liq"]
+          print("NORMAL_PROFIT",sum(j.cagr>0),"BOTH_COST_PROFIT",sum((safe.cagr>0)&(safe.stress_cagr>0)),"PASS_COUNT",len(passed))
+          print("PURE_EMA_BASELINE",j[(j.entry==0)&(j.exitmode==0)][cols].to_string(index=False))
+          for (tf,lev),g in j.groupby(["minutes","lev"]):
+              print("TIMEFRAME",tf,lev,"PROFIT",sum(g.cagr>0))
+              print(g.sort_values("cagr",ascending=False)[cols].head(3).to_string(index=False))
+          print("TOP_CAGR",safe.sort_values("cagr",ascending=False)[cols].head(12).to_string(index=False))
+          print("TOP_RISK_CONTROLLED",safe[(safe.dd<=.20)&(safe.stress_cagr>0)].sort_values("cagr",ascending=False)[cols].head(12).to_string(index=False))
+          print("TOP_TARGETS",passed[cols].to_string(index=False))
+          elig=j[(j.dev_liq==0)&(j.stress_dev_liq==0)&(j.dev_dd>0)&(j.dev_dd<=.30)&(j.dev_cagr>0)&(j.stress_dev_cagr>0)&(j.dev_pf>=1.1)&(j.dev_opens>=100)].copy()
+          elig["score"]=elig.dev_cagr/elig.dev_dd
+          sel=elig.sort_values(["score","id"],ascending=[False,True]).groupby(["minutes","lev"]).head(1)
+          sel.to_csv("dev_selected.csv",index=False)
+          print("DEV_SELECTED",sel[cols].to_string(index=False))
+          chosen=pd.concat([j[(j.entry==0)&(j.exitmode==0)],safe.sort_values("cagr",ascending=False).head(3),sel]).drop_duplicates("id")
+          print("ANNUAL_SELECTED",aa[aa.id.isin(chosen.id)][["id","year","equity","return","dd","opens","win_rate","pf","liquidations"]].to_string(index=False))
+          
+          PY
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xz-eth-ema200-macd
+          path: |
+            grid.csv
+            annual.csv
+            dev_selected.csv
+            backtest.py
