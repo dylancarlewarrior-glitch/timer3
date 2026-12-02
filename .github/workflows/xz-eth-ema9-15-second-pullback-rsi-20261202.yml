@@ -122,7 +122,7 @@ jobs:
           z2=pullback(-l,-h,-c,-f,-slow,0)
           assert np.array_equal(z2,-z),z2
           # No fully detached candle between two touches -> no second entry.
-          l2=l.copy(); l2[5]=10.8
+          l2=l.copy(); l2[4]=10.8; l2[5]=10.8
           assert not np.any(pullback(h[:8],l2[:8],c[:8],f[:8],slow[:8],0))
           print("PULLBACK_STATE_TESTS_PASSED",flush=True)
           
