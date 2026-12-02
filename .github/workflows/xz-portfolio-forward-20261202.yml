@@ -1,0 +1,304 @@
+name: Xianzun frozen strategies portfolio and forward observation
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-portfolio-forward-20261202.yml'
+  workflow_dispatch:
+  schedule:
+    - cron: '15 3 8,15 * *'
+permissions:
+  contents: read
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Compare frozen strategies and update forward record
+        run: |
+          cat > portfolio.py <<'PY'
+          import io,zipfile,urllib.request,urllib.error,time,os
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          HIST_END=pd.Timestamp("2026-11-01",tz="UTC")
+          FWD_START=pd.Timestamp("2026-12-03",tz="UTC")
+          FWD_END=pd.Timestamp("2027-03-03",tz="UTC")
+          def stamp(t): return int(pd.Timestamp(t).timestamp()*1000)
+          def date(s): return pd.Timestamp(s,tz="UTC")
+          def get(asset,kind,m):
+              path=f"klines/{asset}/5m/{asset}-5m-{m}.zip" if kind=="k" else f"fundingRate/{asset}/{asset}-fundingRate-{m}.zip"
+              for i in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=50) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z: d=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      cols=[0,1,2,3,4] if kind=="k" else [0,2]
+                      return d.iloc[:,cols].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                  except urllib.error.HTTPError as e:
+                      if e.code==404: return None
+                      if i==3: raise
+                      time.sleep(2**i)
+                  except Exception:
+                      if i==3: raise
+                      time.sleep(2**i)
+          def load(asset,start,through):
+              # Historical and forward data are contiguous. Only unavailable trailing monthly archives are tolerated.
+              months=pd.period_range(start.strftime("%Y-%m"),(through-pd.Timedelta(seconds=1)).strftime("%Y-%m"),freq="M").astype(str).tolist()
+              jobs=[(kind,m) for m in months for kind in ("k","f")]
+              with ThreadPoolExecutor(max_workers=8) as p: rows=list(p.map(lambda x:get(asset,*x),jobs))
+              kk=[];ff=[];available=start; missing=False
+              for idx,m in enumerate(months):
+                  k,f=rows[2*idx:2*idx+2]
+                  if k is None or f is None:
+                      if date(m+"-01")<HIST_END: raise RuntimeError(f"Historical missing archive {asset} {m}")
+                      missing=True; print("ARCHIVE_PENDING",asset,m,flush=True); continue
+                  if missing: raise RuntimeError(f"Non-trailing archive gap {asset} {m}")
+                  kk.append(k); ff.append(f); available=date(m+"-01")+pd.offsets.MonthBegin(1)
+              k=np.concatenate(kk); f=np.concatenate(ff)
+              end=min(through,available); st=stamp(start); en=stamp(end)
+              k=k[(k[:,0]>=st)&(k[:,0]<en)]; f=f[(f[:,0]>=st)&(f[:,0]<en)]
+              ts=k[:,0].astype(np.int64)
+              assert np.array_equal(ts,np.arange(st,en,300000)),(asset,"candle continuity")
+              assert np.isfinite(k).all() and np.all(k[:,1:]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+              fi=np.rint((f[:,0]-st)/300000).astype(np.int64)
+              assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0) and np.all((fi>=0)&(fi<len(ts))) and len(np.unique(fi))==len(fi)
+              assert np.max(np.abs(f[:,0]-(st+fi*300000)))<60000 and np.max(np.diff(fi))<=96 and fi[0]<=96 and len(ts)-fi[-1]<=97
+              fund=np.zeros(len(ts));fund[fi]=f[:,1]
+              print("DATA",asset,len(ts),len(f),str(start),str(end),flush=True)
+              return ts,k[:,1:5],fund,end
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def rsi(x):
+              a=np.full(len(x),np.nan); g=0.; l=0.
+              for i in range(1,15):
+                  d=x[i]-x[i-1]; g+=max(d,0)/14; l+=max(-d,0)/14
+              for i in range(14,len(x)):
+                  if i>14:
+                      d=x[i]-x[i-1]; g=(g*13+max(d,0))/14; l=(l*13+max(-d,0))/14
+                  a[i]=100*g/(g+l) if g+l>0 else 50
+              return a
+          
+          @njit
+          def pullback(h,l,c,f,slow,line):
+              # A touch episode only begins after a fully detached candle.
+              # Every continuous cluster of touching candles counts once.
+              # Count exactly the second episode; only its first close beyond EMA9 qualifies.
+              sig=np.zeros(len(c),np.int8)
+              side=0; phase=0; count=0
+              for j in range(1,len(c)):
+                  if not np.isfinite(slow[j]) or not np.isfinite(slow[j-1]): continue
+                  current=1 if f[j]>slow[j] else (-1 if f[j]<slow[j] else 0)
+                  if current==0:
+                      side=0; phase=0; count=0; continue
+                  if current!=side:
+                      # Require a real observed crossover (including departure from equality).
+                      crossed=(current==1 and f[j-1]<=slow[j-1]) or (current==-1 and f[j-1]>=slow[j-1])
+                      side=current; phase=0 if crossed else 3; count=0
+                      continue
+                  if phase==3: continue
+                  # Compare the completed candle with the EMA value known at its opening.
+                  target=f[j-1] if line==0 else slow[j-1]
+                  detached=l[j]>f[j-1] if side==1 else h[j]<f[j-1]
+                  touch=l[j]<=target if side==1 else h[j]>=target
+                  reclaim=c[j]>f[j] if side==1 else c[j]<f[j]
+                  if phase==0:
+                      if detached: phase=1
+                  elif phase==1:
+                      if touch:
+                          count+=1; phase=2
+                          if count==2 and reclaim:
+                              sig[j]=side; phase=3
+                  elif phase==2:
+                      if count==2 and reclaim:
+                          sig[j]=side; phase=3
+                      elif detached:
+                          phase=1
+              return sig
+          
+          
+          @njit
+          def atr(h,l,c):
+              t=np.empty(len(c));t[0]=h[0]-l[0]
+              for j in range(1,len(c)):t[j]=max(h[j]-l[j],abs(h[j]-c[j-1]),abs(l[j]-c[j-1]))
+              a=np.full(len(c),np.nan);a[13]=np.mean(t[:14])
+              for j in range(14,len(c)):a[j]=(13*a[j-1]+t[j])/14
+              return a
+          @njit
+          def wr(h,l,c):
+              a=np.full(len(c),np.nan)
+              for j in range(13,len(c)):
+                  hh=np.max(h[j-13:j+1]);ll=np.min(l[j-13:j+1]);a[j]=-100*(hh-c[j])/(hh-ll) if hh>ll else -50
+              return a
+          def bars(k,n):
+              assert len(k)%n==0
+              return np.column_stack((k[::n,0],k[:,1].reshape(-1,n).max(axis=1),k[:,2].reshape(-1,n).min(axis=1),k[n-1::n,3]))
+          def signals(k,mode):
+              # Each signal is available only at its own candle close.
+              n=(6,48,24,6)[mode]; z=bars(k,n); o,h,l,c=z.T
+              r=rsi(c); a=atr(h,l,c); m=np.full(len(c),np.nan); en=np.zeros(len(c),np.int8)
+              exit_short=np.zeros(len(c),np.bool_)
+              if mode==0:
+                  f=ema(c,9);slow=ema(c,15);raw=pullback(h,l,c,f,slow,0)
+                  prev=np.r_[np.nan,r[:-1]]
+                  en=np.where(((raw==1)&(r>=40)&(r<=60)&(r>prev))|((raw==-1)&(r>=40)&(r<=60)&(r<prev)),raw,0).astype(np.int8)
+              elif mode==1:
+                  w=wr(h,l,c);prev=np.r_[np.nan,w[:-1]]
+                  en=np.where((prev>=-20)&(w<-20),-1,0).astype(np.int8)
+                  exit_short=(prev>-50)&(w<=-50)
+              else:
+                  length=200 if mode==2 else 150
+                  m=ema(c,length);hc=bars(k,48)[:,3];hm=ema(hc,length)
+                  ix=(np.arange(len(c))+1)*n//48-1
+                  good=ix>=0; hi=np.maximum(ix,0)
+                  mt=np.where(good,hm[hi],np.nan);ct=np.where(good,hc[hi],np.nan)
+                  low=31 if mode==2 else 32
+                  en=np.where((c>m)&(ct>mt)&(r<low),1,np.where((c<m)&(ct<mt)&(r>100-low),-1,0)).astype(np.int8)
+              return n,en,r,a,m,c,exit_short
+          
+          @njit
+          def engine(k,fund,n,en,r,a,m,c,xs,mode,lev,cost,beg,end,ex):
+              cash=1000.; peak=cash; dd=0.;side=0;qty=0.;ep=0.;before=0.;armed=False;st=0.;dist=0.;best=0.;opposite=0
+              fee=.0005*cost;skid=.0002*cost;opened=0;closed=0;wins=0;losses=0;gp=0.;gl=0.;liq=0;fees=0.;funding=0.
+              days=(end-beg)//288;daily=np.zeros(days);pnls=np.zeros((end-beg)//n+1)
+              # Historical 1.2 and 1.4 execute at 1h/15m subbars. Funding aligned to those opens is validated outside.
+              for i in range(beg,end,ex):
+                  o=k[i,0];h=np.max(k[i:i+ex,1]);l=np.min(k[i:i+ex,2]);last=k[i+ex-1,3]
+                  if side!=0:
+                      fc=-side*qty*o*fund[i];cash+=fc;funding+=fc
+                      if cash+side*qty*(o-ep)<=.005*qty*o:
+                          liq+=1;pnls[closed]=-before;closed+=1;losses+=1;gl+=before;cash=0.;dd=1.;side=0;break
+                  old=side
+                  if i%n==0 and i>beg:
+                      j=i//n-1
+                      close_now=False
+                      if side!=0:
+                          q=r[j] if side==1 else 100-r[j]
+                          if mode==0:
+                              close_now=q<=35 or (armed and q<=60)
+                              if q>=70:armed=True
+                          elif mode==1:close_now=xs[j]
+                          else:
+                              bad=(c[j]<m[j] if side==1 else c[j]>m[j])
+                              opposite=opposite+1 if bad else 0
+                              close_now=q>=(75 if mode==2 else 65) or opposite>=2
+                              if side*(best-ep)>=dist:
+                                  candidate=best-side*2*a[j]
+                                  st=max(st,candidate) if side==1 else min(st,candidate)
+                          if close_now:
+                              px=o*(1-side*skid);ff=qty*px*fee
+                              cash+=side*qty*(px-ep)-ff;fees+=ff
+                              pnl=cash-before;pnls[closed]=pnl;closed+=1
+                              if pnl>0:wins+=1;gp+=pnl
+                              elif pnl<0:losses+=1;gl-=pnl
+                              side=0
+                      if old==0 and side==0 and cash>0 and en[j]!=0:
+                          side=en[j];before=cash;ep=o*(1+side*skid);qty=cash*lev/ep;ff=qty*ep*fee;cash-=ff;fees+=ff
+                          opened+=1;armed=False;opposite=0;best=ep
+                          if mode>=2:dist=(4 if mode==2 else 3)*a[j];st=ep-side*dist
+                  if side!=0:
+                      worst=l if side==1 else h
+                      raw=worst
+                      stophit=mode>=2 and (l<=st if side==1 else h>=st)
+                      if stophit:raw=min(o,st) if side==1 else max(o,st)
+                      if cash+side*qty*(raw-ep)<=.005*qty*raw:
+                          liq+=1;pnls[closed]=-before;closed+=1;losses+=1;gl+=before;cash=0.;dd=1.;side=0;break
+                      if stophit:
+                          px=raw*(1-side*skid);ff=qty*px*fee;cash+=side*qty*(px-ep)-ff;fees+=ff
+                          pnl=cash-before;pnls[closed]=pnl;closed+=1
+                          if pnl>0:wins+=1;gp+=pnl
+                          elif pnl<0:losses+=1;gl-=pnl
+                          side=0
+                      elif mode>=2:best=max(best,h) if side==1 else min(best,l)
+                  eq=cash+side*qty*(last-ep) if side!=0 else cash
+                  peak=max(peak,eq);dd=max(dd,1-eq/peak)
+                  if (i+ex-beg)%288==0:daily[(i+ex-beg)//288-1]=eq
+              equity=daily[-1]
+              return daily,pnls[:closed],equity,dd,opened,closed,wins,losses,gp,gl,liq,fees,funding,side
+          
+          event=os.environ.get("GITHUB_EVENT_NAME","push")
+          # First push runs frozen historical comparison. Scheduled/manual runs attempt completed monthly forward archives.
+          now=pd.Timestamp.now(tz="UTC")
+          through=HIST_END if event=="push" else min(date(now.strftime("%Y-%m")+"-01"),date("2027-04-01"))
+          through=max(through,HIST_END)
+          eth=load("ETHUSDT",date("2020-01-01"),through)
+          manta=load("MANTAUSDT",date("2024-01-18 16:00"),through)
+          common=min(eth[3],manta[3],FWD_END)
+          periods=[("2025",date("2025-01-01"),date("2026-01-01")),("2026_Jan_Oct",date("2026-01-01"),HIST_END),("history_continuous",date("2025-01-01"),HIST_END)]
+          if common>FWD_START:periods.append(("forward",FWD_START,common))
+          else:print("FORWARD_PENDING_ARCHIVES",str(FWD_START),str(common),flush=True)
+          names=["DoubleRetest","WilliamsShort","TrendHunter","Shadow"]
+          levs=[1.,2.,3.,3.];execs=[1,1,12,3]
+          curves=[];metrics=[]; trades=[]
+          for mode,name in enumerate(names):
+              ts,k,fund,avail=manta if mode==1 else eth
+              if mode==0:
+                  ix=np.searchsorted(ts,stamp(date("2024-12-01")));ts=ts[ix:];k=k[ix:];fund=fund[ix:]
+              args=signals(k,mode)
+              # Causal check by shortening only on a fully aligned 4h boundary.
+              cut=48*1000
+              short=signals(k[:cut],mode)
+              assert all(np.array_equal(x[:len(y)],y,equal_nan=True) for x,y in zip(args[1:],short[1:]))
+              ex=execs[mode]
+              assert np.all(np.flatnonzero(fund)%ex==0),(name,"funding off execution grid")
+              for period,begin,end in periods:
+                  beg=np.searchsorted(ts,stamp(begin));fin=np.searchsorted(ts,stamp(end))
+                  assert ts[beg]==stamp(begin) and (fin-beg)%288==0 and beg%args[0]==0 and fin%args[0]==0
+                  for cost in (1.,2.):
+                      daily,pnl,equity,dd,opens,closes,wins,losses,gp,gl,liq,fees,fn,side=engine(k,fund,*args,mode,levs[mode],cost,beg,fin,ex)
+                      if cost==1 and mode==0 and period in ("2025","2026_Jan_Oct"):
+                          expect=1602.521030 if period=="2025" else 1353.568512
+                          assert abs(equity-expect)<.01,(name,period,equity,expect)
+                      if cost==1 and mode==1 and period in ("2025","2026_Jan_Oct"):
+                          expect=9659.491 if period=="2025" else 7258.071
+                          assert abs(equity-expect)<.02,(name,period,equity,expect)
+                      last=pnl[-50:]; g=last[last>0].sum();loss=-last[last<0].sum()
+                      metrics.append(dict(strategy=name,period=period,cost=cost,leverage=levs[mode],equity=equity,ret=equity/1000-1,dd=dd,opens=opens,closes=closes,win_rate=wins/closes if closes else np.nan,pf=gp/gl if gl else np.nan,rolling_n=len(last),rolling_pf=g/loss if loss else np.nan,liquidations=liq,fees=fees,funding=fn,open_side=side))
+                      for d,v in zip(pd.date_range(begin,end-pd.Timedelta(days=1),freq="D"),daily):curves.append(dict(strategy=name,period=period,cost=cost,date=d.isoformat(),equity=v))
+                      for j,p in enumerate(pnl):trades.append(dict(strategy=name,period=period,cost=cost,trade=j+1,pnl=p))
+              print("STRATEGY_DONE",name,flush=True)
+          mm=pd.DataFrame(metrics); cc=pd.DataFrame(curves); tt=pd.DataFrame(trades)
+          mm.to_csv("strategies.csv",index=False);cc.to_csv("daily_equity.csv",index=False);tt.to_csv("closed_trade_pnl.csv",index=False)
+          print("STRATEGY_RESULTS",mm.to_string(index=False))
+          combos={"equal4":[.25,.25,.25,.25],"eth_only":[1/3,0,1/3,1/3],"manta10":[.30,.10,.30,.30]}
+          results=[];cor=[];daily_combo=[]
+          for (period,cost),g in cc.groupby(["period","cost"]):
+              p=g.pivot(index="date",columns="strategy",values="equity")[names]
+              returns=p.pct_change(fill_method=None);returns.iloc[0]=p.iloc[0]/1000-1
+              returns=returns.replace([np.inf,-np.inf],np.nan)
+              co=returns.corr(min_periods=20)
+              for x in names:
+                  for y in names:cor.append(dict(period=period,cost=cost,a=x,b=y,corr=co.loc[x,y]))
+              print("CORRELATION",period,cost,co.to_string())
+              for key,w in combos.items():
+                  curve=p.to_numpy()@np.array(w);ext=np.r_[1000,curve];dd=1-ext/np.maximum.accumulate(ext)
+                  dr=ext[1:]/ext[:-1]-1
+                  results.append(dict(period=period,cost=cost,portfolio=key,days=len(curve),equity=curve[-1],ret=curve[-1]/1000-1,dd_daily=np.max(dd),annual_vol=np.std(dr,ddof=1)*np.sqrt(365),worst_day=np.min(dr)))
+                  for d,v in zip(p.index,curve):daily_combo.append(dict(period=period,cost=cost,portfolio=key,date=d,equity=v))
+          rr=pd.DataFrame(results);rr.to_csv("portfolio.csv",index=False);pd.DataFrame(cor).to_csv("correlation.csv",index=False);pd.DataFrame(daily_combo).to_csv("portfolio_daily.csv",index=False)
+          print("PORTFOLIO_RESULTS",rr.to_string(index=False))
+          print("FORWARD_COVERAGE",str(FWD_START),str(common),"complete",common>=FWD_END,flush=True)
+          
+          PY
+          python -u portfolio.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frozen-strategy-portfolio
+          retention-days: 90
+          path: |
+            portfolio.py
+            strategies.csv
+            daily_equity.csv
+            closed_trade_pnl.csv
+            portfolio.csv
+            correlation.csv
+            portfolio_daily.csv
