@@ -1,0 +1,228 @@
+name: Xianzun DoubleRetest frozen loss diagnostics
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-double-retest-loss-diagnostics-20261202.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Test second distinct EMA pullback and RSI exits
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, itertools, json
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          months=pd.period_range("2024-12","2026-10",freq="M").astype(str).tolist()
+          def download(item):
+              kind,m=item
+              path=(f"klines/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}/5m/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}-5m-{m}.zip" if kind in ("k","b") else f"fundingRate/ETHUSDT/ETHUSDT-fundingRate-{m}.zip")
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=50) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z: df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      if kind in ("k","b"):
+                          a=df.iloc[:,[0,1,2,3,4,5,7]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                          return kind,m,a
+                      a=df.iloc[:,[0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                      return kind,m,a
+                  except Exception:
+                      if attempt==3: raise
+                      time.sleep(2**attempt)
+          with ThreadPoolExecutor(max_workers=8) as p:
+              rows=list(p.map(download,[("k",m) for m in months]+[("f",m) for m in months]))
+          k=np.concatenate([a for kind,m,a in rows if kind=="k"])
+          f=np.concatenate([a for kind,m,a in rows if kind=="f"])
+          ts=k[:,0].astype(np.int64)
+          start=int(pd.Timestamp("2024-12-01",tz="UTC").timestamp()*1000)
+          end=int(pd.Timestamp("2026-11-01",tz="UTC").timestamp()*1000)
+          assert np.array_equal(ts,np.arange(start,end,300000)), "Missing, duplicate, or misordered 5m bars"
+          assert np.all(k[:,1:5]>0) and np.all(k[:,5:]>=0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+          assert len(f)>0 and np.all(np.diff(f[:,0])>0) and np.isfinite(f).all()
+          # Funding timestamps occasionally differ by a few ms: map to nearest preceding 5m open; reject large drift.
+          fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
+          assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000
+          assert np.all((fi>=0)&(fi<len(ts))) and len(np.unique(fi))==len(fi)
+          assert np.max(np.diff(fi))<=96 and fi[0]<=96 and len(ts)-fi[-1]<=97, "Funding coverage gap"
+          fund=np.zeros(len(ts)); fund[fi]=f[:,1]
+          op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+          years=np.array([np.searchsorted(ts,int(pd.Timestamp(f"{y}-01-01",tz="UTC").timestamp()*1000)) for y in (2025,2026)])
+          print("DATA",len(ts),len(f),flush=True)
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def rsi(x):
+              a=np.full(len(x),np.nan); g=0.; l=0.
+              for i in range(1,15):
+                  d=x[i]-x[i-1]; g+=max(d,0)/14; l+=max(-d,0)/14
+              for i in range(14,len(x)):
+                  if i>14:
+                      d=x[i]-x[i-1]; g=(g*13+max(d,0))/14; l=(l*13+max(-d,0))/14
+                  a[i]=100*g/(g+l) if g+l>0 else 50
+              return a
+          
+          @njit
+          def pullback(h,l,c,f,slow,line):
+              # A touch episode only begins after a fully detached candle.
+              # Every continuous cluster of touching candles counts once.
+              # Count exactly the second episode; only its first close beyond EMA9 qualifies.
+              sig=np.zeros(len(c),np.int8)
+              side=0; phase=0; count=0
+              for j in range(1,len(c)):
+                  if not np.isfinite(slow[j]) or not np.isfinite(slow[j-1]): continue
+                  current=1 if f[j]>slow[j] else (-1 if f[j]<slow[j] else 0)
+                  if current==0:
+                      side=0; phase=0; count=0; continue
+                  if current!=side:
+                      # Require a real observed crossover (including departure from equality).
+                      crossed=(current==1 and f[j-1]<=slow[j-1]) or (current==-1 and f[j-1]>=slow[j-1])
+                      side=current; phase=0 if crossed else 3; count=0
+                      continue
+                  if phase==3: continue
+                  # Compare the completed candle with the EMA value known at its opening.
+                  target=f[j-1] if line==0 else slow[j-1]
+                  detached=l[j]>f[j-1] if side==1 else h[j]<f[j-1]
+                  touch=l[j]<=target if side==1 else h[j]>=target
+                  reclaim=c[j]>f[j] if side==1 else c[j]<f[j]
+                  if phase==0:
+                      if detached: phase=1
+                  elif phase==1:
+                      if touch:
+                          count+=1; phase=2
+                          if count==2 and reclaim:
+                              sig[j]=side; phase=3
+                  elif phase==2:
+                      if count==2 and reclaim:
+                          sig[j]=side; phase=3
+                      elif detached:
+                          phase=1
+              return sig
+          
+          # Synthetic tests: cross, detach, first touch cluster, detach, second touch.
+          f=np.array([9.,11.,11.,11.,11.,11.,11.,11.,11.,11.])
+          slow=np.full(10,10.)
+          c=np.array([9.,12.,13.,10.8,11.5,13.,10.8,11.5,13.,11.5])
+          h=c+0.2; l=c-0.2
+          z=pullback(h,l,c,f,slow,0)
+          assert np.flatnonzero(z).tolist()==[7] and z[7]==1,z
+          z2=pullback(-l,-h,-c,-f,-slow,0)
+          assert np.array_equal(z2,-z),z2
+          # No fully detached candle between two touches -> no second entry.
+          l2=l.copy(); l2[4]=10.8; l2[5]=10.8
+          assert not np.any(pullback(h[:8],l2[:8],c[:8],f[:8],slow[:8],0))
+          print("PULLBACK_STATE_TESTS_PASSED",flush=True)
+          
+          @njit
+          def engine(op,hi,lo,cl,fund,sig,r,n,rf,sl,tp,trail,lev,cost,beg,end):
+              cash=1000.; peak=cash; dd=0.; side=0; qty=0.; ep=0.; before=0.
+              opens=0; closes=0; wins=0; losses=0; gp=0.; gl=0.; liq=0
+              fees=0.; funding=0.; slip=0.; longs=0; shorts=0; armed=False
+              trace=np.zeros(((end-beg)//n+1,12)); start_i=0; mfe=0.; mae=0.
+              fee=.0005*cost; skid=.0002*cost
+              for i in range(beg,end):
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i]; cash+=fc; funding+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  if i%n==0 and i>beg:
+                      j=i//n-1; old=side
+                      if side!=0:
+                          q=r[j] if side==1 else 100-r[j]
+                          close_now=q<=sl
+                          if trail==0: close_now=close_now or q>=tp
+                          else:
+                              if armed and q<=tp-10: close_now=True
+                              if q>=tp: armed=True
+                          if close_now:
+                              px=op[i]*(1-side*skid); ff=qty*px*fee
+                              cash+=side*qty*(px-ep)-ff; fees+=ff; slip+=qty*abs(px-op[i])
+                              pnl=cash-before
+                              trace[closes]=np.array([start_i,i,side,before,pnl,1 if q<=sl else 2,mfe,mae,ep,px,r[start_i//n-1],r[j]])
+                              closes+=1
+                              if pnl>0: wins+=1; gp+=pnl
+                              elif pnl<0: losses+=1; gl-=pnl
+                              side=0
+                      if old==0 and side==0 and cash>0 and sig[j]!=0 and np.isfinite(r[j]):
+                          direction=sig[j]; q=r[j] if direction==1 else 100-r[j]
+                          prev=r[j-1] if direction==1 else 100-r[j-1]
+                          ok=rf==0 or (rf==1 and 50<=q<=65) or (rf==2 and 40<=q<=60 and q>prev) or (rf==3 and 45<=q<=65 and q>prev)
+                          # Do not open already at the chosen RSI exit threshold.
+                          if ok and sl<q<tp:
+                              side=direction; before=cash; ep=op[i]*(1+side*skid); qty=cash*lev/ep
+                              ff=qty*ep*fee; cash-=ff; fees+=ff; slip+=qty*abs(ep-op[i])
+                              opens+=1; armed=False; start_i=i; mfe=0.; mae=0.
+                              if side==1: longs+=1
+                              else: shorts+=1
+                  if side!=0:
+                      worst=lo[i] if side==1 else hi[i]
+                      best=hi[i] if side==1 else lo[i]
+                      mfe=max(mfe,side*(best-ep)/ep); mae=max(mae,-side*(worst-ep)/ep)
+                      if cash+side*qty*(worst-ep)<=.005*qty*worst:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  eq=cash+side*qty*(cl[i]-ep) if side!=0 else cash
+                  peak=max(peak,eq); dd=max(dd,1-eq/peak)
+              equity=cash+side*qty*(cl[end-1]-ep) if side!=0 else cash
+              return equity,dd,opens,closes,wins,losses,gp,gl,liq,fees,funding,slip,longs,shorts,side!=0,trace[:closes]
+          
+          
+          n=6
+          c=cl[n-1::n];h=hi.reshape(-1,n).max(axis=1);l=lo.reshape(-1,n).min(axis=1)
+          fast=ema(c,9);slow=ema(c,15);r=rsi(c);longema=ema(c,200)
+          sig=pullback(h,l,c,fast,slow,0)
+          cross=np.sign(fast-slow)
+          changes=np.r_[0,(cross[1:]*cross[:-1]<0).astype(int)]
+          cross20=pd.Series(changes).rolling(20,min_periods=20).sum().to_numpy()
+          alltr=[]
+          for y,b,e,expected in [("2025",years[0],years[1],1602.521030),("2026",years[1],len(ts),1353.568512)]:
+              z=engine(op,hi,lo,cl,fund,sig,r,n,2,35,70,1,1.,1.,b,e)
+              assert abs(z[0]-expected)<.01 and z[8]==0 and not z[-2],z[:-1]
+              print("REPRODUCED",y,z[:-1],flush=True)
+              t=pd.DataFrame(z[-1],columns=["entry_i","exit_i","side","before","pnl","exit_reason","mfe","mae","entry_price","exit_price","entry_rsi","exit_rsi"])
+              j=t.entry_i.astype(int).to_numpy()//n-1
+              x=t.exit_i.astype(int).to_numpy()//n-1
+              t["year"]=y;t["entry_time"]=pd.to_datetime(ts[t.entry_i.astype(int)],unit="ms",utc=True);t["exit_time"]=pd.to_datetime(ts[t.exit_i.astype(int)],unit="ms",utc=True)
+              t["month"]=t.exit_time.dt.strftime("%Y-%m")
+              t["direction"]=np.where(t.side==1,"long","short")
+              t["reason"]=np.where(t.exit_reason==1,"RSI_stop","RSI_trailing")
+              t["ret"]=t.pnl/t.before
+              t["hours"]=(t.exit_i-t.entry_i)/12
+              t["ema200_align"]=np.where(t.side.to_numpy()*(c[j]-longema[j])>0,"aligned","counter")
+              t["cross20"]=cross20[j]
+              t["chop"]=pd.cut(t.cross20,[-1,1,3,100],labels=["0-1","2-3","4+"]).astype(str)
+              t["reversed_before_exit"]=[bool(np.any(side*cross[a+1:b+1]<0)) for a,b,side in zip(j,x,t.side)]
+              t["profit_giveback"]=t.mfe-t.ret
+              alltr.append(t)
+          df=pd.concat(alltr,ignore_index=True);df.to_csv("trades.csv",index=False)
+          def summary(keys):
+              for key,g in df.groupby(keys,observed=True):
+                  loss=g[g.pnl<0];win=g[g.pnl>0]
+                  print("GROUP",key,"n",len(g),"loss_n",len(loss),"net",round(g.pnl.sum(),2),"gross_loss",round(-loss.pnl.sum(),2),"gross_win",round(win.pnl.sum(),2),"avg_ret_pct",round(g.ret.mean()*100,3),"pf",round(win.pnl.sum()/-loss.pnl.sum(),3) if len(loss) else "NA")
+          for keys in [["year","direction"],["year","reason"],["year","ema200_align"],["year","chop"],["year","reversed_before_exit"],["month"]]:
+              summary(keys)
+          for y,g in df.groupby("year"):
+              l=g[g.pnl<0]; print("LOSS_MFE",y,"count",len(l),"MFE_ge_1pct",int((l.mfe>=.01).sum()),"MFE_ge_2pct",int((l.mfe>=.02).sum()),"median_MFE",l.mfe.median(),"median_MAE",l.mae.median(),"median_hours",l.hours.median())
+          print("WORST_TRADES",df.nsmallest(10,"ret")[["entry_time","exit_time","direction","reason","pnl","ret","mfe","mae","ema200_align","cross20","reversed_before_exit"]].to_string(index=False))
+          
+          PY
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: double-retest-loss-diagnostics
+          path: |
+            trades.csv
+            backtest.py
