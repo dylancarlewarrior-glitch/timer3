@@ -1,0 +1,391 @@
+name: EMA120 RSI exit optimization fixed entries 1x 3x 5x
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-ema120-rsi-exit-opt-20261203.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Optimize only RSI exit thresholds across unchanged entry families
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, itertools, json
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          months=pd.period_range("2020-12","2026-11",freq="M").astype(str).tolist()
+          def download(item):
+              kind,m=item
+              path=(f"klines/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}/5m/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}-5m-{m}.zip" if kind in ("k","b") else f"fundingRate/ETHUSDT/ETHUSDT-fundingRate-{m}.zip")
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=50) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z: df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      if kind in ("k","b"):
+                          a=df.iloc[:,[0,1,2,3,4,5,7]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                          return kind,m,a
+                      a=df.iloc[:,[0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                      return kind,m,a
+                  except Exception:
+                      if attempt==3: raise
+                      time.sleep(2**attempt)
+          
+          from urllib.error import HTTPError
+          def safe_download(item):
+              try:return download(item)
+              except HTTPError as e:
+                  if e.code!=404:raise
+                  kind,m=item
+                  print("MISSING_ARCHIVE",kind,m,flush=True)
+                  return kind,m,None
+          with ThreadPoolExecutor(max_workers=12) as pool:
+              rows=list(pool.map(safe_download,[("k",m) for m in months]+[("f",m) for m in months]))
+          km={m:a for kind,m,a in rows if kind=="k" and a is not None}
+          fm={m:a for kind,m,a in rows if kind=="f" and a is not None}
+          def ms(x):return int(pd.Timestamp(x,tz="UTC").timestamp()*1000)
+          # Use only full years with one prior warmup month of price data and complete funding.
+          # Run each year independently even when an earlier archive is absent.
+          def get_year(y):
+              last="2026-11" if y==2026 else f"{y}-12"
+              mm=pd.period_range("2024-12" if y==2026 else f"{y-1}-12",last,freq="M").astype(str).tolist()
+              required=[m for m in mm if m>=f"{y}-01"]
+              if any(m not in km for m in mm) or any(m not in fm for m in required):
+                  print("SKIP_YEAR",y,"missing_price",[m for m in mm if m not in km],"missing_funding",[m for m in required if m not in fm],flush=True)
+                  return None
+              k=np.concatenate([km[m] for m in mm]);f=np.concatenate([fm[m] for m in required])
+              ts=k[:,0].astype(np.int64);start=ms(mm[0]+"-01");end=ms("2026-12-01" if y==2026 else f"{y+1}-01-01")
+              assert np.array_equal(ts,np.arange(start,end,300000))
+              assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+              assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
+              fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
+              beg=np.searchsorted(ts,ms(f"{y}-01-01"))
+              assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000 and len(np.unique(fi))==len(fi)
+              assert np.all((fi>=beg)&(fi<len(ts))) and np.max(np.diff(fi))<=96 and fi[0]-beg<=96 and len(ts)-fi[-1]<=97
+              fund=np.zeros(len(ts));fund[fi]=f[:,1]
+              print("YEAR_DATA",y,len(ts),len(f),flush=True)
+              return ts,k,fund,beg
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def rsi(x):
+              a=np.full(len(x),np.nan); g=0.; l=0.
+              for i in range(1,15):
+                  d=x[i]-x[i-1]; g+=max(d,0)/14; l+=max(-d,0)/14
+              for i in range(14,len(x)):
+                  if i>14:
+                      d=x[i]-x[i-1]; g=(g*13+max(d,0))/14; l=(l*13+max(-d,0))/14
+                  a[i]=100*g/(g+l) if g+l>0 else 50
+              return a
+          
+          @njit
+          def pullback(h,l,c,f,slow,line):
+              # A touch episode only begins after a fully detached candle.
+              # Every continuous cluster of touching candles counts once.
+              # Count exactly the second episode; only its first close beyond EMA9 qualifies.
+              sig=np.zeros(len(c),np.int8)
+              side=0; phase=0; count=0
+              for j in range(1,len(c)):
+                  if not np.isfinite(slow[j]) or not np.isfinite(slow[j-1]): continue
+                  current=1 if f[j]>slow[j] else (-1 if f[j]<slow[j] else 0)
+                  if current==0:
+                      side=0; phase=0; count=0; continue
+                  if current!=side:
+                      # Require a real observed crossover (including departure from equality).
+                      crossed=(current==1 and f[j-1]<=slow[j-1]) or (current==-1 and f[j-1]>=slow[j-1])
+                      side=current; phase=0 if crossed else 3; count=0
+                      continue
+                  if phase==3: continue
+                  # Compare the completed candle with the EMA value known at its opening.
+                  target=f[j-1] if line==0 else slow[j-1]
+                  detached=l[j]>f[j-1] if side==1 else h[j]<f[j-1]
+                  touch=l[j]<=target if side==1 else h[j]>=target
+                  reclaim=c[j]>f[j] if side==1 else c[j]<f[j]
+                  if phase==0:
+                      if detached: phase=1
+                  elif phase==1:
+                      if touch:
+                          count+=1; phase=2
+                          if count==2 and reclaim:
+                              sig[j]=side; phase=3
+                  elif phase==2:
+                      if count==2 and reclaim:
+                          sig[j]=side; phase=3
+                      elif detached:
+                          phase=1
+              return sig
+          
+          # Synthetic tests: cross, detach, first touch cluster, detach, second touch.
+          f=np.array([9.,11.,11.,11.,11.,11.,11.,11.,11.,11.])
+          slow=np.full(10,10.)
+          c=np.array([9.,12.,13.,10.8,11.5,13.,10.8,11.5,13.,11.5])
+          h=c+0.2; l=c-0.2
+          z=pullback(h,l,c,f,slow,0)
+          assert np.flatnonzero(z).tolist()==[7] and z[7]==1,z
+          z2=pullback(-l,-h,-c,-f,-slow,0)
+          assert np.array_equal(z2,-z),z2
+          # No fully detached candle between two touches -> no second entry.
+          l2=l.copy(); l2[4]=10.8; l2[5]=10.8
+          assert not np.any(pullback(h[:8],l2[:8],c[:8],f[:8],slow[:8],0))
+          print("PULLBACK_STATE_TESTS_PASSED",flush=True)
+          
+          @njit
+          def engine(op,hi,lo,cl,fund,sig,r,n,rf,sl,tp,trail,lev,cost,beg,end):
+              cash=1000.; peak=cash; dd=0.; side=0; qty=0.; ep=0.; before=0.
+              opens=0; closes=0; wins=0; losses=0; gp=0.; gl=0.; liq=0
+              fees=0.; funding=0.; slip=0.; longs=0; shorts=0; armed=False
+              fee=.0005*cost; skid=.0002*cost
+              for i in range(beg,end):
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i]; cash+=fc; funding+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  if i%n==0 and i>beg:
+                      j=i//n-1; old=side
+                      if side!=0:
+                          q=r[j] if side==1 else 100-r[j]
+                          close_now=q<=sl
+                          if trail==0: close_now=close_now or q>=tp
+                          else:
+                              if armed and q<=tp-10: close_now=True
+                              if q>=tp: armed=True
+                          if close_now:
+                              px=op[i]*(1-side*skid); ff=qty*px*fee
+                              cash+=side*qty*(px-ep)-ff; fees+=ff; slip+=qty*abs(px-op[i])
+                              pnl=cash-before; closes+=1
+                              if pnl>0: wins+=1; gp+=pnl
+                              elif pnl<0: losses+=1; gl-=pnl
+                              side=0
+                      if old==0 and side==0 and cash>0 and sig[j]!=0 and np.isfinite(r[j]):
+                          direction=sig[j]; q=r[j] if direction==1 else 100-r[j]
+                          prev=r[j-1] if direction==1 else 100-r[j-1]
+                          ok=rf==0 or (rf==1 and 50<=q<=65) or (rf==2 and 40<=q<=60 and q>prev) or (rf==3 and 45<=q<=65 and q>prev)
+                          # Do not open already at the chosen RSI exit threshold.
+                          if ok and sl<q<tp:
+                              side=direction; before=cash; ep=op[i]*(1+side*skid); qty=cash*lev/ep
+                              ff=qty*ep*fee; cash-=ff; fees+=ff; slip+=qty*abs(ep-op[i])
+                              opens+=1; armed=False
+                              if side==1: longs+=1
+                              else: shorts+=1
+                  if side!=0:
+                      worst=lo[i] if side==1 else hi[i]
+                      if cash+side*qty*(worst-ep)<=.005*qty*worst:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  eq=cash+side*qty*(cl[i]-ep) if side!=0 else cash
+                  peak=max(peak,eq); dd=max(dd,1-eq/peak)
+              equity=cash+side*qty*(cl[end-1]-ep) if side!=0 else cash
+              return equity,dd,opens,closes,wins,losses,gp,gl,liq,fees,funding,slip,longs,shorts,side!=0
+          
+          def evaluate(n,sig,r,rf,sl,tp,trail,lev,cost,beg,end):
+              z=engine(op,hi,lo,cl,fund,sig,r,n,rf,sl,tp,trail,lev,cost,beg,end)
+              a=dict(zip(("equity","dd","opens","closes","wins","losses","gross_profit","gross_loss","liquidations","fees","funding","slippage","longs","shorts","open_end"),z))
+              a["return"]=a["equity"]/1000-1
+              a["cagr"]=(a["equity"]/1000)**(288*365.25/(end-beg))-1
+              a["pf"]=a["gross_profit"]/a["gross_loss"] if a["gross_loss"] else np.nan
+              a["payoff"]=(a["gross_profit"]/a["wins"])/(a["gross_loss"]/a["losses"]) if a["wins"] and a["losses"] else np.nan
+              a["win_rate"]=a["wins"]/a["closes"] if a["closes"] else np.nan
+              return a
+          
+          
+          # Regime indicators evaluated on completed 30m or 2H bars only.
+          def wilder(x,n=14):
+              x=np.asarray(x,float); out=np.full(len(x),np.nan)
+              valid=np.flatnonzero(np.isfinite(x))
+              if len(valid)<n:return out
+              start=valid[0]; assert np.isfinite(x[start:]).all()
+              j=start+n-1;out[j]=x[start:j+1].mean()
+              for i in range(j+1,len(x)):out[i]=(out[i-1]*(n-1)+x[i])/n
+              return out
+          def regime(n):
+              c=cl[n-1::n];h=hi.reshape(-1,n).max(axis=1);l=lo.reshape(-1,n).min(axis=1)
+              pc=np.r_[np.nan,c[:-1]]
+              tr=np.maximum(h-l,np.maximum(abs(h-pc),abs(l-pc)))
+              tr[0]=h[0]-l[0]
+              up=np.r_[np.nan,np.diff(h)];dn=np.r_[np.nan,-np.diff(l)]
+              plus=np.where((up>dn)&(up>0),up,0.);minus=np.where((dn>up)&(dn>0),dn,0.)
+              plus[0]=minus[0]=np.nan
+              atr=wilder(tr);plus=wilder(plus);minus=wilder(minus)
+              den=plus+minus;dx=np.divide(100*abs(plus-minus),den,out=np.zeros_like(den),where=den>0);dx[~np.isfinite(den)]=np.nan
+              adx=wilder(dx);pdi=100*plus/atr;mdi=100*minus/atr
+              span=pd.Series(h).rolling(14).max()-pd.Series(l).rolling(14).min()
+              chop=100*np.log10(pd.Series(tr).rolling(14).sum()/span.where(span>0))/np.log10(14)
+              er=pd.Series(c).diff(20).abs()/pd.Series(c).diff().abs().rolling(20).sum().replace(0,np.nan)
+              return adx,pdi,mdi,chop.to_numpy(),er.to_numpy()
+          
+          
+          # Primary interpretation: EMA120 is the only trend filter and RSI supplies
+          # entry and exit. Separately test adding EMA120 to the frozen double retest.
+          # q=RSI for long, 100-RSI for short. Both directions use mirrored thresholds.
+          # A crossover must be observed on completed bars; no same-bar reentry.
+          def entry_signals(c,e,r,base):
+              trend=np.where(c>e,1,np.where(c<e,-1,0)).astype(np.int8)
+              prev=np.r_[np.nan,r[:-1]]
+              sigs={}
+              for x in (35,40,45,50,55):
+                  sigs[f"cross{x}"]=np.where((trend==1)&(prev<=x)&(r>x),1,np.where((trend==-1)&(prev>=100-x)&(r<100-x),-1,0)).astype(np.int8)
+              sigs["band40_60"]=np.where((r>=40)&(r<=60)&(trend*(r-prev)>0),trend,0).astype(np.int8)
+              sigs["EMA_cross"]=np.where((trend!=0)&(trend!=np.r_[0,trend[:-1]])&(r>=40)&(r<=60),trend,0).astype(np.int8)
+              sigs["double_retest"]=np.where(trend==base,base,0).astype(np.int8)
+              return sigs
+          
+          # Freeze all eight entry families and the original engine. Search only RSI exit
+          # thresholds (direct or existing 10-point trailing mode), never tune by year.
+          # Keep the existing sl<q<tp entry guard exactly as before.
+          families=("cross35","cross40","cross45","cross50","cross55","band40_60","EMA_cross","double_retest")
+          tfs=(5,15,30,60,120,240);levers=(1.,3.,5.);costs=(1.,2.)
+          years=range(2021,2027)
+          def valid(name,sl,tp,trail):
+              if not 15<=sl<=45 or not 55<=tp<=85:return False
+              if trail and tp<65:return False
+              if name.startswith("cross"):
+                  e=int(name[5:])
+                  return sl<=e-5 and tp>=e+5
+              return sl<=40
+          specs=[("ORIGINAL",35,70,1)]
+          for name,sl,tp,trail in itertools.product(families,range(15,46,5),range(55,86,5),(0,1)):
+              if valid(name,sl,tp,trail):specs.append((name,sl,tp,trail))
+          assert len(set(specs))==len(specs)
+          print("GRID",len(specs),flush=True)
+          anchors={2021:(110.06995655,61),2022:(94.00560442,73),2023:(575.72492543,100),2024:(64.86737438,71),2025:(8881.35155254,69),2026:(5683.48853060,55)}
+          def prepare(y):
+              global op,hi,lo,cl,fund
+              data=get_year(y);assert data is not None,y
+              ts,k,fund,beg=data
+              op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+              return ts,beg
+          def signals_for(n):
+              c=cl[n-1::n];h=hi.reshape(-1,n).max(axis=1);l=lo.reshape(-1,n).min(axis=1)
+              r=rsi(c);adx,*_=regime(n)
+              raw=pullback(h,l,c,ema(c,9),ema(c,15),0)
+              base=np.where(adx>=20,raw,0).astype(np.int8);e=ema(c,120)
+              signals=entry_signals(c,e,r,base);signals["ORIGINAL"]=base
+              for key,sig in signals.items():
+                  if key!="ORIGINAL":assert np.all((sig*(c-e))[sig!=0]>0)
+              return r,signals
+          def run_one(y,n,beg,end,r,signals,name,sl,tp,trail,lev,cost,stage):
+              rf=2 if name in ("ORIGINAL","double_retest") else 0
+              a=evaluate(n,signals[name],r,rf,sl,tp,trail,lev,cost,beg,end)
+              assert np.isfinite(a["equity"]) and a["equity"]>=0 and a["closes"]<=a["opens"] and a["opens"]-a["closes"]==int(a["open_end"])
+              a.update(tf=n*5,case=name,sl=sl,tp=tp,trail=trail,lev=lev,cost=cost,year=str(y) if y<2026 else "2026_Jan_Nov",stage=stage)
+              return a
+          rows=[]
+          for y in years:
+              ts,beg=prepare(y)
+              for tf in tfs:
+                  n=tf//5;assert len(ts)%n==0 and beg%n==0
+                  r,signals=signals_for(n)
+                  if tf==30:
+                      z=evaluate(n,signals["ORIGINAL"],r,2,35,70,1,5.,1.,beg,len(ts))
+                      assert abs(z["equity"]-anchors[y][0])<.01 and z["opens"]==anchors[y][1],(y,z)
+                      print("BASELINE_REPRODUCED",y,z["equity"],z["opens"],flush=True)
+                  for name,sl,tp,trail in specs:
+                      for lev,cost in itertools.product(levers,costs):
+                          rows.append(run_one(y,n,beg,len(ts),r,signals,name,sl,tp,trail,lev,cost,"coarse"))
+                  print("COARSE_TF_YEAR",y,tf,len(rows),flush=True)
+              pd.DataFrame(rows).to_csv("annual.csv",index=False)
+          assert len(rows)==len(specs)*6*6*6
+          def summarize(rows):
+              df=pd.DataFrame(rows);rank=[]
+              assert not df.duplicated(["tf","case","sl","tp","trail","lev","cost","year"]).any()
+              for (tf,case,sl,tp,trail,lev),g in df.groupby(["tf","case","sl","tp","trail","lev"],sort=False):
+                  n=g[g.cost==1].sort_values("year");st=g[g.cost==2].sort_values("year")
+                  assert len(n)==len(st)==6
+                  d=dict(tf=int(tf),case=case,sl=int(sl),tp=int(tp),trail=int(trail),lev=float(lev),years=n.year.tolist(),equity=n.equity.round(6).tolist(),ret=n["return"].round(8).tolist(),dd=n.dd.round(8).tolist(),opens=n.opens.tolist(),win=n.win_rate.round(8).tolist(),pf=n.pf.round(8).tolist(),liq=n.liquidations.tolist(),stress_equity=st.equity.round(6).tolist(),stress_ret=st["return"].round(8).tolist(),stress_dd=st.dd.round(8).tolist(),stress_liq=st.liquidations.tolist())
+                  d.update(profitable=int((n["return"]>0).sum()),stress_profitable=int((st["return"]>0).sum()),worst_dd=float(max(n.dd.max(),st.dd.max())),min_stress=float(st["return"].min()),mean_ret=float(n["return"].mean()),min_opens=int(n.opens.min()),median_ret=float(n["return"].median()),stress_geomean=float(np.prod(1+st["return"])**(1/6)-1))
+                  rank.append(d)
+              return rank
+          def eligible(d):return sum(d["liq"])+sum(d["stress_liq"])==0 and d["min_opens"]>=20
+          def score(d):return (d["stress_profitable"],d["profitable"],d["min_stress"],-d["worst_dd"],d["stress_geomean"])
+          coarse=summarize(rows)
+          print("COARSE_COMPLETE",len(rows),len(coarse),flush=True)
+          # Validate prior 30m and 4h anchors under the identical engine, before fine search.
+          checks={(30,"cross35",20,60,0,3.):[1389.842295,1511.558797,928.311324,1523.493431,351.226236,843.948788],(30,"cross35",25,60,0,5.):[1635.926985,2158.988756,940.917903,1331.182089,149.469616,454.830926],(30,"double_retest",25,75,1,3.):[1531.225208,1265.753428,1422.827892,746.848046,972.266490,1874.392581],(30,"double_retest",30,70,1,5.):[368.195514,509.601351,1045.286933,353.884439,1776.691508,4398.689037],(240,"cross40",35,60,0,3.):[1560.692641,1006.410988,1137.747735,649.149542,1465.296603,1716.672766],(240,"cross45",35,70,1,3.):[1483.844415,1429.49007,498.885424,1007.033739,4016.957829,2145.409698]}
+          seen=set()
+          for d in coarse:
+              key=(d["tf"],d["case"],d["sl"],d["tp"],d["trail"],d["lev"])
+              if key in checks:
+                  assert np.max(np.abs(np.array(d["equity"])-checks[key]))<.00001,(key,d)
+                  seen.add(key)
+                  print("ANCHOR_REPRODUCED",key,flush=True)
+          assert len(seen)==len(checks)
+          # Fine tune integer RSI thresholds around the best eligible coarse point for
+          # each timeframe/leverage/strategy family group. Also refine the best low-DD
+          # point, if present. Same entry and same exit mode; no new indicators.
+          coarsekeys=set(specs);fine={tf:set() for tf in tfs}
+          for tf,lev,group in itertools.product(tfs,levers,("standalone","double_retest")):
+              g=[d for d in coarse if d["tf"]==tf and d["lev"]==lev and d["case"]!="ORIGINAL" and ((d["case"]=="double_retest")==(group=="double_retest"))]
+              eg=[d for d in g if eligible(d)]
+              seeds=[max(eg or g,key=score)]
+              low=[d for d in eg if d["worst_dd"]<=.30]
+              if low:seeds.append(max(low,key=score))
+              for d in seeds:
+                  for sl,tp in itertools.product(range(d["sl"]-2,d["sl"]+3),range(d["tp"]-2,d["tp"]+3)):
+                      key=(d["case"],sl,tp,d["trail"])
+                      if key not in coarsekeys and valid(*key):fine[tf].add(key)
+          print("FINE_GRID",json.dumps({str(k):len(v) for k,v in fine.items()}),flush=True)
+          for y in years:
+              ts,beg=prepare(y)
+              for tf in tfs:
+                  n=tf//5;r,signals=signals_for(n)
+                  for name,sl,tp,trail in sorted(fine[tf]):
+                      for lev,cost in itertools.product(levers,costs):
+                          rows.append(run_one(y,n,beg,len(ts),r,signals,name,sl,tp,trail,lev,cost,"fine"))
+                  print("FINE_TF_YEAR",y,tf,len(rows),flush=True)
+              pd.DataFrame(rows).to_csv("annual.csv",index=False)
+          assert len(rows)==len(specs)*216+sum(map(len,fine.values()))*36
+          rank=summarize(rows)
+          pd.DataFrame(rank).to_csv("summary.csv",index=False)
+          # All configurations remain in CSV. Log complete annual details for winners,
+          # original, and common-parameter comparisons, including no-qualified outcomes.
+          def emit(tag,d):print(tag,json.dumps(d),flush=True)
+          for d in rank:
+              if d["case"]=="ORIGINAL":emit("BASE",d)
+          for tf,lev in itertools.product(tfs,levers):
+              g=[d for d in rank if d["tf"]==tf and d["lev"]==lev and d["case"]!="ORIGINAL"]
+              eg=[d for d in g if eligible(d)]
+              safe=[d for d in eg if d["worst_dd"]<=.30]
+              emit("STATS",dict(tf=tf,lev=lev,total=len(g),eligible=len(eg),all6=sum(d["profitable"]==6 for d in g),stress6=sum(d["stress_profitable"]==6 for d in g),qualified6=sum(d["profitable"]==6 and d["stress_profitable"]==6 for d in safe),safe=len(safe),max_profit=max(d["profitable"] for d in g)))
+              for group in ("standalone","double_retest"):
+                  gg=[d for d in g if (d["case"]=="double_retest")==(group=="double_retest")]
+                  ee=[d for d in gg if eligible(d)]
+                  best=max(ee or gg,key=score)
+                  emit("BEST",dict(**best,group=group,eligible=eligible(best)))
+                  low=[d for d in ee if d["worst_dd"]<=.30]
+                  if low:emit("LOW_DD",dict(**max(low,key=score),group=group))
+              for d in sorted(eg or g,key=score,reverse=True)[:3]:emit("TOP",d)
+              for d in g:
+                  if d["stress_profitable"]==6 and d["profitable"]==6:emit("ALL6",dict(**d,eligible=eligible(d)))
+          # Show identical parameter settings across leverages for globally selected
+          # best robust configurations, not independent cherry-picked leverage winners.
+          for group in ("standalone","double_retest"):
+              for lev in levers:
+                  gg=[d for d in rank if d["lev"]==lev and d["case"]!="ORIGINAL" and ((d["case"]=="double_retest")==(group=="double_retest")) and eligible(d)]
+                  best=max(gg,key=score)
+                  for d in rank:
+                      if all(d[k]==best[k] for k in ("tf","case","sl","tp","trail")):emit("MATCHED",dict(**d,selected_at=lev,group=group))
+          print("COMPLETE",len(rows),len(rank),flush=True)
+          
+          PY
+          python -m py_compile backtest.py
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xz-ema120-rsi-exit-opt
+          path: |
+            annual.csv
+            summary.csv
+            backtest.py
