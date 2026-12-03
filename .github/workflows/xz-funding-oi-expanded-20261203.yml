@@ -223,7 +223,7 @@ jobs:
               return eq,dd,opens,closed,wins,losses,gp,gl,liq,fees,funding,slip,longs,shorts,stops,targets,ambig,skipped,timed,side!=0
           rows=[]
           def evaluate(symbol,family,key,sig,st,tgt,flat,n,rr,op,hi,lo,cl,fund,periods,leverage=(1.,)):
-              for lev,cost in itertools.product(leverage,(1.,2.))
+              for lev,cost in itertools.product(leverage,(1.,2.)):
                   for year,b,e in periods:
                       z=engine(op,hi,lo,cl,fund,sig,st,tgt,flat,n,rr,lev,cost,b,e)
                       d=dict(zip(("equity","dd","opens","closes","wins","losses","gp","gl","liq","fees","funding","slippage","longs","shorts","stops","targets","ambiguous","skipped","timed","open_end"),z))
@@ -320,6 +320,7 @@ jobs:
           print("COMPLETE",len(df),"historical_rows",int((df.family=="earlier").sum()),flush=True)
           
           PY
+          python -m py_compile backtest.py
           python -u backtest.py
       - uses: actions/upload-artifact@v4
         if: always()
