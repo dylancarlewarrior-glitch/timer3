@@ -1,0 +1,448 @@
+name: ADX20 F01-F08 combination tests independent annual 3x 5x
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-double-retest-adx20-f01-f08-20261203.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Test F combinations against frozen original and verify E anchors
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, itertools, json
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          months=pd.period_range("2020-12","2026-11",freq="M").astype(str).tolist()
+          def download(item):
+              kind,m=item
+              path=(f"klines/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}/5m/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}-5m-{m}.zip" if kind in ("k","b") else f"fundingRate/ETHUSDT/ETHUSDT-fundingRate-{m}.zip")
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=50) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z: df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      if kind in ("k","b"):
+                          a=df.iloc[:,[0,1,2,3,4,5,7]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                          return kind,m,a
+                      a=df.iloc[:,[0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                      return kind,m,a
+                  except Exception:
+                      if attempt==3: raise
+                      time.sleep(2**attempt)
+          
+          from urllib.error import HTTPError
+          def safe_download(item):
+              try:return download(item)
+              except HTTPError as e:
+                  if e.code!=404:raise
+                  kind,m=item
+                  print("MISSING_ARCHIVE",kind,m,flush=True)
+                  return kind,m,None
+          with ThreadPoolExecutor(max_workers=12) as pool:
+              rows=list(pool.map(safe_download,[("k",m) for m in months]+[("f",m) for m in months]))
+          km={m:a for kind,m,a in rows if kind=="k" and a is not None}
+          fm={m:a for kind,m,a in rows if kind=="f" and a is not None}
+          def ms(x):return int(pd.Timestamp(x,tz="UTC").timestamp()*1000)
+          # Use only full years with one prior warmup month of price data and complete funding.
+          # Run each year independently even when an earlier archive is absent.
+          def get_year(y):
+              last="2026-11" if y==2026 else f"{y}-12"
+              mm=pd.period_range("2024-12" if y==2026 else f"{y-1}-12",last,freq="M").astype(str).tolist()
+              required=[m for m in mm if m>=f"{y}-01"]
+              if any(m not in km for m in mm) or any(m not in fm for m in required):
+                  print("SKIP_YEAR",y,"missing_price",[m for m in mm if m not in km],"missing_funding",[m for m in required if m not in fm],flush=True)
+                  return None
+              k=np.concatenate([km[m] for m in mm]);f=np.concatenate([fm[m] for m in required])
+              ts=k[:,0].astype(np.int64);start=ms(mm[0]+"-01");end=ms("2026-12-01" if y==2026 else f"{y+1}-01-01")
+              assert np.array_equal(ts,np.arange(start,end,300000))
+              assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+              assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
+              fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
+              beg=np.searchsorted(ts,ms(f"{y}-01-01"))
+              assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000 and len(np.unique(fi))==len(fi)
+              assert np.all((fi>=beg)&(fi<len(ts))) and np.max(np.diff(fi))<=96 and fi[0]-beg<=96 and len(ts)-fi[-1]<=97
+              fund=np.zeros(len(ts));fund[fi]=f[:,1]
+              print("YEAR_DATA",y,len(ts),len(f),flush=True)
+              return ts,k,fund,beg
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def rsi(x):
+              a=np.full(len(x),np.nan); g=0.; l=0.
+              for i in range(1,15):
+                  d=x[i]-x[i-1]; g+=max(d,0)/14; l+=max(-d,0)/14
+              for i in range(14,len(x)):
+                  if i>14:
+                      d=x[i]-x[i-1]; g=(g*13+max(d,0))/14; l=(l*13+max(-d,0))/14
+                  a[i]=100*g/(g+l) if g+l>0 else 50
+              return a
+          
+          @njit
+          def pullback(h,l,c,f,slow,line):
+              # A touch episode only begins after a fully detached candle.
+              # Every continuous cluster of touching candles counts once.
+              # Count exactly the second episode; only its first close beyond EMA9 qualifies.
+              sig=np.zeros(len(c),np.int8)
+              side=0; phase=0; count=0
+              for j in range(1,len(c)):
+                  if not np.isfinite(slow[j]) or not np.isfinite(slow[j-1]): continue
+                  current=1 if f[j]>slow[j] else (-1 if f[j]<slow[j] else 0)
+                  if current==0:
+                      side=0; phase=0; count=0; continue
+                  if current!=side:
+                      # Require a real observed crossover (including departure from equality).
+                      crossed=(current==1 and f[j-1]<=slow[j-1]) or (current==-1 and f[j-1]>=slow[j-1])
+                      side=current; phase=0 if crossed else 3; count=0
+                      continue
+                  if phase==3: continue
+                  # Compare the completed candle with the EMA value known at its opening.
+                  target=f[j-1] if line==0 else slow[j-1]
+                  detached=l[j]>f[j-1] if side==1 else h[j]<f[j-1]
+                  touch=l[j]<=target if side==1 else h[j]>=target
+                  reclaim=c[j]>f[j] if side==1 else c[j]<f[j]
+                  if phase==0:
+                      if detached: phase=1
+                  elif phase==1:
+                      if touch:
+                          count+=1; phase=2
+                          if count==2 and reclaim:
+                              sig[j]=side; phase=3
+                  elif phase==2:
+                      if count==2 and reclaim:
+                          sig[j]=side; phase=3
+                      elif detached:
+                          phase=1
+              return sig
+          
+          # Synthetic tests: cross, detach, first touch cluster, detach, second touch.
+          f=np.array([9.,11.,11.,11.,11.,11.,11.,11.,11.,11.])
+          slow=np.full(10,10.)
+          c=np.array([9.,12.,13.,10.8,11.5,13.,10.8,11.5,13.,11.5])
+          h=c+0.2; l=c-0.2
+          z=pullback(h,l,c,f,slow,0)
+          assert np.flatnonzero(z).tolist()==[7] and z[7]==1,z
+          z2=pullback(-l,-h,-c,-f,-slow,0)
+          assert np.array_equal(z2,-z),z2
+          # No fully detached candle between two touches -> no second entry.
+          l2=l.copy(); l2[4]=10.8; l2[5]=10.8
+          assert not np.any(pullback(h[:8],l2[:8],c[:8],f[:8],slow[:8],0))
+          print("PULLBACK_STATE_TESTS_PASSED",flush=True)
+          
+          @njit
+          def engine(op,hi,lo,cl,fund,sig,r,n,rf,sl,tp,trail,lev,cost,beg,end):
+              cash=1000.; peak=cash; dd=0.; side=0; qty=0.; ep=0.; before=0.
+              opens=0; closes=0; wins=0; losses=0; gp=0.; gl=0.; liq=0
+              fees=0.; funding=0.; slip=0.; longs=0; shorts=0; armed=False
+              fee=.0005*cost; skid=.0002*cost
+              for i in range(beg,end):
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i]; cash+=fc; funding+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  if i%n==0 and i>beg:
+                      j=i//n-1; old=side
+                      if side!=0:
+                          q=r[j] if side==1 else 100-r[j]
+                          close_now=q<=sl
+                          if trail==0: close_now=close_now or q>=tp
+                          else:
+                              if armed and q<=tp-10: close_now=True
+                              if q>=tp: armed=True
+                          if close_now:
+                              px=op[i]*(1-side*skid); ff=qty*px*fee
+                              cash+=side*qty*(px-ep)-ff; fees+=ff; slip+=qty*abs(px-op[i])
+                              pnl=cash-before; closes+=1
+                              if pnl>0: wins+=1; gp+=pnl
+                              elif pnl<0: losses+=1; gl-=pnl
+                              side=0
+                      if old==0 and side==0 and cash>0 and sig[j]!=0 and np.isfinite(r[j]):
+                          direction=sig[j]; q=r[j] if direction==1 else 100-r[j]
+                          prev=r[j-1] if direction==1 else 100-r[j-1]
+                          ok=rf==0 or (rf==1 and 50<=q<=65) or (rf==2 and 40<=q<=60 and q>prev) or (rf==3 and 45<=q<=65 and q>prev)
+                          # Do not open already at the chosen RSI exit threshold.
+                          if ok and sl<q<tp:
+                              side=direction; before=cash; ep=op[i]*(1+side*skid); qty=cash*lev/ep
+                              ff=qty*ep*fee; cash-=ff; fees+=ff; slip+=qty*abs(ep-op[i])
+                              opens+=1; armed=False
+                              if side==1: longs+=1
+                              else: shorts+=1
+                  if side!=0:
+                      worst=lo[i] if side==1 else hi[i]
+                      if cash+side*qty*(worst-ep)<=.005*qty*worst:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  eq=cash+side*qty*(cl[i]-ep) if side!=0 else cash
+                  peak=max(peak,eq); dd=max(dd,1-eq/peak)
+              equity=cash+side*qty*(cl[end-1]-ep) if side!=0 else cash
+              return equity,dd,opens,closes,wins,losses,gp,gl,liq,fees,funding,slip,longs,shorts,side!=0
+          
+          def evaluate(n,sig,r,rf,sl,tp,trail,lev,cost,beg,end):
+              z=engine(op,hi,lo,cl,fund,sig,r,n,rf,sl,tp,trail,lev,cost,beg,end)
+              a=dict(zip(("equity","dd","opens","closes","wins","losses","gross_profit","gross_loss","liquidations","fees","funding","slippage","longs","shorts","open_end"),z))
+              a["return"]=a["equity"]/1000-1
+              a["cagr"]=(a["equity"]/1000)**(288*365.25/(end-beg))-1
+              a["pf"]=a["gross_profit"]/a["gross_loss"] if a["gross_loss"] else np.nan
+              a["payoff"]=(a["gross_profit"]/a["wins"])/(a["gross_loss"]/a["losses"]) if a["wins"] and a["losses"] else np.nan
+              a["win_rate"]=a["wins"]/a["closes"] if a["closes"] else np.nan
+              return a
+          
+          
+          # Regime indicators evaluated on completed 30m or 2H bars only.
+          def wilder(x,n=14):
+              x=np.asarray(x,float); out=np.full(len(x),np.nan)
+              valid=np.flatnonzero(np.isfinite(x))
+              if len(valid)<n:return out
+              start=valid[0]; assert np.isfinite(x[start:]).all()
+              j=start+n-1;out[j]=x[start:j+1].mean()
+              for i in range(j+1,len(x)):out[i]=(out[i-1]*(n-1)+x[i])/n
+              return out
+          def regime(n):
+              c=cl[n-1::n];h=hi.reshape(-1,n).max(axis=1);l=lo.reshape(-1,n).min(axis=1)
+              pc=np.r_[np.nan,c[:-1]]
+              tr=np.maximum(h-l,np.maximum(abs(h-pc),abs(l-pc)))
+              tr[0]=h[0]-l[0]
+              up=np.r_[np.nan,np.diff(h)];dn=np.r_[np.nan,-np.diff(l)]
+              plus=np.where((up>dn)&(up>0),up,0.);minus=np.where((dn>up)&(dn>0),dn,0.)
+              plus[0]=minus[0]=np.nan
+              atr=wilder(tr);plus=wilder(plus);minus=wilder(minus)
+              den=plus+minus;dx=np.divide(100*abs(plus-minus),den,out=np.zeros_like(den),where=den>0);dx[~np.isfinite(den)]=np.nan
+              adx=wilder(dx);pdi=100*plus/atr;mdi=100*minus/atr
+              span=pd.Series(h).rolling(14).max()-pd.Series(l).rolling(14).min()
+              chop=100*np.log10(pd.Series(tr).rolling(14).sum()/span.where(span>0))/np.log10(14)
+              er=pd.Series(c).diff(20).abs()/pd.Series(c).diff().abs().rolling(20).sum().replace(0,np.nan)
+              return adx,pdi,mdi,chop.to_numpy(),er.to_numpy()
+          
+          @njit
+          def structure(h,l,c,f,slow):
+              sig=np.zeros(len(c),np.int8);level=np.full(len(c),np.nan)
+              side=0;phase=0;count=0;ext=0.
+              for j in range(1,len(c)):
+                  if not np.isfinite(slow[j]) or not np.isfinite(slow[j-1]):continue
+                  current=1 if f[j]>slow[j] else -1 if f[j]<slow[j] else 0
+                  if current==0:
+                      side=0;phase=0;count=0;continue
+                  if current!=side:
+                      crossed=(current==1 and f[j-1]<=slow[j-1]) or (current==-1 and f[j-1]>=slow[j-1])
+                      side=current;phase=0 if crossed else 3;count=0;continue
+                  if phase==3:continue
+                  detached=l[j]>f[j-1] if side==1 else h[j]<f[j-1]
+                  reclaim=c[j]>f[j] if side==1 else c[j]<f[j]
+                  if phase==0:
+                      if detached:phase=1
+                  elif phase==1:
+                      if not detached:
+                          count+=1;phase=2
+                          if count==2:
+                              ext=l[j] if side==1 else h[j]
+                              if reclaim:sig[j]=side;level[j]=ext;phase=3
+                  elif phase==2:
+                      if count==2:
+                          ext=min(ext,l[j]) if side==1 else max(ext,h[j])
+                          if reclaim:sig[j]=side;level[j]=ext;phase=3;continue
+                      if detached:phase=1
+              return sig,level
+          @njit
+          def exits(op,hi,lo,cl,fund,sig,r,atr,f,slow,structure,lev,cost,beg,end,mode,param):
+              # 0 original; 1 fixed % stop; 2 ATR stop; 3 1ATR stop and fixed RR only;
+              # 4 1ATR stop + BE at 1R; 5 1ATR stop + ATR trailing at 1R, no RSI take;
+              # 6 direct RSI take; 8 EMA reversal supplement; 9 structure stop.
+              cash=1000.;peak=cash;dd=0.;side=0;qty=0.;ep=0.;before=0.;armed=False
+              opens=closes=wins=losses=liq=longs=shorts=0
+              fees=funding=slip=gp=gl=0.
+              stop=np.nan;target=np.nan;risk=0.;entryfee=0.;extreme=0.;armed_r=False
+              stop_count=target_count=rsi_count=ema_count=skips=0
+              fee=.0005*cost;skid=.0002*cost
+              for i in range(beg,end):
+                  old=side
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i];cash+=fc;funding+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1;closes+=1;losses+=1;gl+=before;cash=0.;dd=1.;side=0;break
+                  reason=0;rawpx=0.
+                  if side!=0:
+                      # Existing stop order at the opening gap precedes a newly confirmed RSI exit.
+                      if np.isfinite(stop) and side*(op[i]-stop)<=0:
+                          reason=1;rawpx=op[i]
+                      elif np.isfinite(target) and side*(op[i]-target)>=0:
+                          reason=2;rawpx=target
+                      elif i%6==0 and i>beg:
+                          j=i//6-1;q=r[j] if side==1 else 100-r[j]
+                          if mode!=3:
+                              close_now=q<=35
+                              if mode==6:
+                                  close_now=close_now or q>=param
+                              elif mode!=5:
+                                  if armed and q<=60:close_now=True
+                                  if q>=70:armed=True
+                              if close_now:reason=3;rawpx=op[i]
+                              elif mode==8 and side*(f[j]-slow[j])<=0:
+                                  reason=4;rawpx=op[i]
+                  if reason:
+                      px=rawpx*(1-side*skid);ff=qty*px*fee
+                      cash+=side*qty*(px-ep)-ff;fees+=ff;slip+=qty*abs(px-rawpx)
+                      pnl=cash-before;closes+=1
+                      if pnl>0:wins+=1;gp+=pnl
+                      elif pnl<0:losses+=1;gl-=pnl
+                      if reason==1:stop_count+=1
+                      elif reason==2:target_count+=1
+                      elif reason==3:rsi_count+=1
+                      else:ema_count+=1
+                      side=0
+                  if i%6==0 and i>beg and old==0 and side==0 and cash>0:
+                      j=i//6-1
+                      if sig[j]!=0 and np.isfinite(r[j]):
+                          d=int(sig[j]);q=r[j] if d==1 else 100-r[j];prev=r[j-1] if d==1 else 100-r[j-1]
+                          if 40<=q<=60 and q>prev:
+                              px=op[i]*(1+d*skid);st=np.nan;ta=np.nan
+                              if mode==1:st=px*(1-d*param)
+                              elif mode in (2,3,4,5):st=px-d*atr[j]*(param if mode==2 else 1.)
+                              elif mode==9:st=structure[j]-d*param*atr[j]
+                              if mode in (1,2,3,4,5,9) and (not np.isfinite(st) or d*(op[i]-st)<=0 or st<=0):
+                                  skips+=1
+                              else:
+                                  side=d;before=cash;ep=px;qty=cash*lev/ep;entryfee=qty*ep*fee
+                                  cash-=entryfee;fees+=entryfee;slip+=qty*abs(ep-op[i]);opens+=1
+                                  if side==1:longs+=1
+                                  else:shorts+=1
+                                  armed=False;armed_r=False;stop=st;target=np.nan;extreme=ep
+                                  risk=side*(ep-st) if np.isfinite(st) else 0.
+                                  if mode==3:target=ep+side*param*risk
+                  if side!=0:
+                      worst=lo[i] if side==1 else hi[i];best=hi[i] if side==1 else lo[i]
+                      hitstop=np.isfinite(stop) and side*(worst-stop)<=0
+                      hittarget=np.isfinite(target) and side*(best-target)>=0
+                      # If both levels hit in same 5m bar, adverse stop wins.
+                      rawstop=op[i] if hitstop and side*(op[i]-stop)<=0 else stop
+                      adverse=rawstop if hitstop else worst
+                      if cash+side*qty*(adverse-ep)<=.005*qty*adverse:
+                          liq+=1;closes+=1;losses+=1;gl+=before;cash=0.;dd=1.;side=0;break
+                      if hitstop or hittarget:
+                          rawpx=rawstop if hitstop else target;px=rawpx*(1-side*skid);ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff;fees+=ff;slip+=qty*abs(px-rawpx)
+                          pnl=cash-before;closes+=1
+                          if pnl>0:wins+=1;gp+=pnl
+                          elif pnl<0:losses+=1;gl-=pnl
+                          if hitstop:stop_count+=1
+                          else:target_count+=1
+                          side=0
+                      elif mode in (4,5):
+                          extreme=max(extreme,best) if side==1 else min(extreme,best)
+                          if side*(extreme-ep)>=risk:armed_r=True
+                          if armed_r:
+                              # Changes become effective only on next 5m bar. ATR known at this bar close.
+                              if mode==4:
+                                  # Estimated breakeven including both fees and slippage, excluding funding.
+                                  be=(side*ep+entryfee/qty)/(side-fee)/(1-side*skid)
+                                  stop=max(stop,be) if side==1 else min(stop,be)
+                              else:
+                                  jj=(i+1)//6-1
+                                  if jj>=0 and np.isfinite(atr[jj]):
+                                      candidate=extreme-side*param*atr[jj]
+                                      stop=max(stop,candidate) if side==1 else min(stop,candidate)
+                  eq=cash+side*qty*(cl[i]-ep) if side else cash
+                  peak=max(peak,eq);dd=max(dd,1-eq/peak)
+              equity=cash+side*qty*(cl[end-1]-ep) if side else cash
+              return equity,dd,opens,closes,wins,losses,gp,gl,liq,fees,funding,slip,longs,shorts,side!=0,stop_count,target_count,rsi_count,ema_count,skips
+          def evaluate_e(sig,r,atr,f,slow,level,lev,cost,beg,end,mode,param):
+              z=exits(op,hi,lo,cl,fund,sig,r,atr,f,slow,level,lev,cost,beg,end,mode,param)
+              a=dict(zip(("equity","dd","opens","closes","wins","losses","gross_profit","gross_loss","liquidations","fees","funding","slippage","longs","shorts","open_end","price_stops","targets","rsi_exits","ema_exits","skipped_invalid_stop"),z))
+              a["return"]=a["equity"]/1000-1
+              a["pf"]=a["gross_profit"]/a["gross_loss"] if a["gross_loss"] else np.nan
+              a["payoff"]=(a["gross_profit"]/a["wins"])/(a["gross_loss"]/a["losses"]) if a["wins"] and a["losses"] else np.nan
+              a["win_rate"]=a["wins"]/a["closes"] if a["closes"] else np.nan
+              return a
+          # Structure implementation must match frozen signals including synthetic mirror.
+          ss,ll=structure(h,l,c,f,slow)
+          assert np.array_equal(ss,pullback(h,l,c,f,slow,0))
+          ss,ll=structure(-l,-h,-c,-f,-slow)
+          assert np.array_equal(ss,pullback(-l,-h,-c,-f,-slow,0))
+          print("STRUCTURE_TESTS_PASSED",flush=True)
+          rows=[]
+          anchors={2021:(110.06995655,61),2022:(94.00560442,73),2023:(575.72492543,100),2024:(64.86737438,71),2025:(8881.35155254,69),2026:(5683.48853060,55)}
+          for y in range(2021,2027):
+              data=get_year(y);assert data is not None,y
+              ts,k,fund,beg=data
+              op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+              c=cl[5::6];h=hi.reshape(-1,6).max(axis=1);l=lo.reshape(-1,6).min(axis=1)
+              f=ema(c,9);slow=ema(c,15);r=rsi(c);adx,*_=regime(6)
+              raw=pullback(h,l,c,f,slow,0);raws,level=structure(h,l,c,f,slow)
+              assert np.array_equal(raw,raws)
+              base=np.where(adx>=20,raw,0).astype(np.int8)
+              pc=np.r_[c[0],c[:-1]];atr=wilder(np.maximum(h-l,np.maximum(abs(h-pc),abs(l-pc))))
+              e200=ema(c,200)
+              z=evaluate(6,base,r,2,35,70,1,5.,1.,beg,len(ts))
+              assert abs(z["equity"]-anchors[y][0])<.01 and z["opens"]==anchors[y][1],(y,z)
+              print("BASELINE_REPRODUCED",y,z["equity"],z["opens"],flush=True)
+              # Reuse the exact E03/E07 exit engine; each F variant is isolated against E00.
+              adx30=np.where(adx>=30,raw,0).astype(np.int8)
+              spread01=np.where(abs(f-slow)>=.1*atr,base,0).astype(np.int8)
+              spread02=np.where(abs(f-slow)>=.2*atr,base,0).astype(np.int8)
+              combined=np.where(abs(f-slow)>=.2*atr,adx30,0).astype(np.int8)
+              cases=[
+                  ("F00_original",base,0,0.),
+                  ("F01_ADX30_RSI65",adx30,6,65.),
+                  ("F02_spread01_RSI65",spread01,6,65.),
+                  ("F03_spread02_RSI65",spread02,6,65.),
+                  ("F04_ADX30_RR2",adx30,3,2.),
+                  ("F05_spread01_RR2",spread01,3,2.),
+                  ("F06_spread02_RR2",spread02,3,2.),
+                  ("F07_ADX30_spread02_RSI65",combined,6,65.),
+                  ("F08_ADX30_spread02_RR2",combined,3,2.),
+              ]
+              assert len(cases)==9
+              # Reproduce E03 RR2 and E07 RSI65 on unfiltered entries before running F.
+              e03_anchors={2021:(2201.764088,3051.154005),2022:(770.775705,598.598375),2023:(733.160268,579.193955),2024:(510.627480,315.583152),2025:(1939.664199,2853.409938),2026:(1037.545425,1040.105264)}
+              e07_anchors={2021:(2041.183293,1970.511933),2022:(755.664706,505.751697),2023:(644.413405,428.622965),2024:(257.063276,86.592717),2025:(2303.978309,3595.760358),2026:(1939.763557,2855.959754)}
+              for k,lev in enumerate((3.,5.)):
+                  for mode,param,anchor in ((3,2.,e03_anchors),(6,65.,e07_anchors)):
+                      check=evaluate_e(base,r,atr,f,slow,level,lev,1.,beg,len(ts),mode,param)
+                      assert abs(check["equity"]-anchor[y][k])<.00001,(y,lev,mode,check)
+                      print("EXIT_ANCHOR_REPRODUCED",y,lev,mode,check["equity"],flush=True)
+              for lev,cost in itertools.product((3.,5.),(1.,2.)):
+                  z=evaluate(6,base,r,2,35,70,1,lev,cost,beg,len(ts))
+                  zz=evaluate_e(base,r,atr,f,slow,level,lev,cost,beg,len(ts),0,0.)
+                  for key in ("equity","dd","opens","closes","wins","losses","fees","funding","slippage","liquidations"):
+                      assert abs(z[key]-zz[key])<1e-7,(y,lev,cost,key,z[key],zz[key])
+                  for case,sig,mode,param in cases:
+                      a=evaluate_e(sig,r,atr,f,slow,level,lev,cost,beg,len(ts),mode,param)
+                      assert np.isfinite(a["equity"]) and a["equity"]>=0 and a["closes"]<=a["opens"] and a["opens"]-a["closes"]==int(a["open_end"])
+                      a.update(case=case,lev=lev,cost=cost,year=str(y) if y<2026 else "2026_Jan_Nov")
+                      rows.append(a)
+              pd.DataFrame(rows).to_csv("annual.csv",index=False)
+              print("YEAR_COMPLETE",y,len(rows),flush=True)
+          df=pd.DataFrame(rows);assert len(df)==216 and not df.duplicated(["case","lev","cost","year"]).any()
+          rank=[]
+          for (case,lev),g in df.groupby(["case","lev"]):
+              n=g[g.cost==1].sort_values("year");st=g[g.cost==2].sort_values("year")
+              assert len(n)==len(st)==6
+              d=dict(case=case,lev=lev,years=n.year.tolist(),equity=n.equity.round(6).tolist(),ret=n["return"].round(8).tolist(),dd=n.dd.round(8).tolist(),opens=n.opens.tolist(),win=n.win_rate.round(8).tolist(),pf=n.pf.round(8).tolist(),liq=n.liquidations.tolist(),stress_equity=st.equity.round(6).tolist(),stress_ret=st["return"].round(8).tolist(),stress_dd=st.dd.round(8).tolist(),stress_liq=st.liquidations.tolist(),price_stops=n.price_stops.tolist(),skips=n.skipped_invalid_stop.tolist())
+              d.update(profitable=int((n["return"]>0).sum()),stress_profitable=int((st["return"]>0).sum()),worst_dd=float(max(n.dd.max(),st.dd.max())),min_stress=float(st["return"].min()),mean_ret=float(n["return"].mean()))
+              rank.append(d)
+              print("ANNUAL",json.dumps(d),flush=True)
+          pd.DataFrame(rank).to_csv("summary.csv",index=False)
+          print("COMPLETE",len(df),len(rank),flush=True)
+          
+          PY
+          python -m py_compile backtest.py
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xz-adx20-f01-f08-annual
+          path: |
+            annual.csv
+            summary.csv
+            backtest.py
