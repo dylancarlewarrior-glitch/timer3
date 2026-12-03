@@ -274,7 +274,7 @@ jobs:
               assert abs(z["equity"]-anchors[y][0])<.01 and z["opens"]==anchors[y][1],(y,z)
               print("BASELINE_REPRODUCED",y,z["equity"],z["opens"],flush=True)
               for name,sl,tp,trail in specs:
-                  sig=signals[name];rf=2 if name=="ORIGINAL" else 0
+                  sig=signals[name];rf=2 if name in ("ORIGINAL","double_retest") else 0
                   for lev,cost in itertools.product((3.,5.),(1.,2.)):
                       a=evaluate(6,sig,r,rf,sl,tp,trail,lev,cost,beg,len(ts))
                       assert np.isfinite(a["equity"]) and a["equity"]>=0 and a["closes"]<=a["opens"] and a["opens"]-a["closes"]==int(a["open_end"])
