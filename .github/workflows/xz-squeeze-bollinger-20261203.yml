@@ -1,0 +1,255 @@
+name: S02 Squeeze Momentum and S08 Bollinger mean reversion ETH BTC
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-squeeze-bollinger-20261203.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Test squeeze releases and Bollinger reentry
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, itertools, json
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          months=pd.period_range("2024-12","2026-10",freq="M").astype(str).tolist()
+          
+          def load(symbol):
+              def download(item):
+                  kind,m=item
+                  path=f"klines/{symbol}/5m/{symbol}-5m-{m}.zip" if kind=="k" else f"fundingRate/{symbol}/{symbol}-fundingRate-{m}.zip"
+                  for attempt in range(4):
+                      try:
+                          with urllib.request.urlopen(BASE+"/"+path,timeout=50) as r: raw=r.read()
+                          with zipfile.ZipFile(io.BytesIO(raw)) as z: df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                          a=df.iloc[:,[0,1,2,3,4,5,7,9] if kind=="k" else [0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                          return kind,m,a
+                      except Exception:
+                          if attempt==3:raise
+                          time.sleep(2**attempt)
+              with ThreadPoolExecutor(max_workers=8) as pool:
+                  rows=list(pool.map(download,[("k",m) for m in months]+[("f",m) for m in months]))
+              k=np.concatenate([a for kind,m,a in rows if kind=="k"]);f=np.concatenate([a for kind,m,a in rows if kind=="f"])
+              ts=k[:,0].astype(np.int64);start=int(pd.Timestamp("2024-12-01",tz="UTC").timestamp()*1000);end=int(pd.Timestamp("2026-11-01",tz="UTC").timestamp()*1000)
+              assert np.array_equal(ts,np.arange(start,end,300000))
+              assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,5:]>=0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+              assert np.all(k[:,7]<=k[:,5]+1e-7)
+              assert np.isfinite(f).all() and len(f)>0 and np.all(np.diff(f[:,0])>0)
+              fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
+              assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000 and np.all((fi>=0)&(fi<len(ts))) and len(np.unique(fi))==len(fi)
+              assert np.max(np.diff(fi))<=96 and fi[0]<=96 and len(ts)-fi[-1]<=97
+              fund=np.zeros(len(ts));fund[fi]=f[:,1]
+              print("DATA",symbol,len(ts),len(f),flush=True)
+              return ts,k,fund
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def ema_valid(x,n):
+              a=np.full(len(x),np.nan)
+              start=0
+              while start<len(x) and not np.isfinite(x[start]):start+=1
+              if start+n>len(x):return a
+              j=start+n-1;a[j]=np.mean(x[start:j+1])
+              for i in range(j+1,len(x)):a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def atr(h,l,c):
+              tr=np.empty(len(c));tr[0]=h[0]-l[0]
+              for j in range(1,len(c)):tr[j]=max(h[j]-l[j],abs(h[j]-c[j-1]),abs(l[j]-c[j-1]))
+              a=np.full(len(c),np.nan);a[13]=np.mean(tr[:14])
+              for j in range(14,len(c)):a[j]=(13*a[j-1]+tr[j])/14
+              return a
+          
+          
+          def sma(x,n):return pd.Series(x).rolling(n).mean().to_numpy()
+          def bb(c,m):
+              mid=sma(c,20);sd=pd.Series(c).rolling(20).std(ddof=0).to_numpy()
+              return mid,mid+m*sd,mid-m*sd
+          def adx(h,l,c):
+              pc=np.r_[c[0],c[:-1]]
+              tr=np.maximum(h-l,np.maximum(abs(h-pc),abs(l-pc)))
+              up=np.r_[0.,np.diff(h)];dn=np.r_[0.,-np.diff(l)]
+              plus=np.where((up>dn)&(up>0),up,0.);minus=np.where((dn>up)&(dn>0),dn,0.)
+              # Wilder smoothing seeded from 14 valid observations, DM starts on bar 1.
+              plus[0]=minus[0]=np.nan
+              plus=wilder(plus,14);minus=wilder(minus,14)
+              den=plus+minus
+              dx=np.divide(100*abs(plus-minus),den,out=np.zeros_like(den),where=den>0);dx[~np.isfinite(den)]=np.nan
+              return wilder(dx,14)
+          @njit
+          def wilder(x,n):
+              out=np.full(len(x),np.nan);s=0
+              while s<len(x) and not np.isfinite(x[s]):s+=1
+              if s+n>len(x):return out
+              j=s+n-1;out[j]=np.mean(x[s:j+1])
+              for i in range(j+1,len(x)):out[i]=(out[i-1]*(n-1)+x[i])/n
+              return out
+          def momentum(h,l,c):
+              mid=(pd.Series(h).rolling(20).max().to_numpy()+pd.Series(l).rolling(20).min().to_numpy())/2
+              y=c-(mid+sma(c,20))/2
+              x=np.arange(20,dtype=float);w=1/20+(19-x.mean())*(x-x.mean())/np.sum((x-x.mean())**2)
+              return np.r_[np.full(19,np.nan),np.convolve(y,w[::-1],mode="valid")]
+          @njit
+          def squeeze(c,inside,mom,a,minrun,accel,atrmul):
+              sig=np.zeros(len(c),np.int8);st=np.full(len(c),np.nan);run=0
+              for j in range(1,len(c)):
+                  if inside[j]:run+=1;continue
+                  if run>=minrun and np.isfinite(mom[j]) and np.isfinite(a[j]):
+                      d=1 if mom[j]>0 else -1 if mom[j]<0 else 0
+                      if d!=0 and (not accel or d*(mom[j]-mom[j-1])>0):
+                          sig[j]=d;st[j]=c[j]-d*atrmul*a[j]
+                  run=0
+              return sig,st
+          @njit
+          def meanrev(h,l,c,mid,upper,lower,a,adxv,limit,sm):
+              sig=np.zeros(len(c),np.int8);st=np.full(len(c),np.nan);tgt=np.full(len(c),np.nan)
+              for j in range(1,len(c)):
+                  if not np.isfinite(a[j]) or not np.isfinite(mid[j]):continue
+                  if limit>0 and not (adxv[j]<=limit):continue
+                  # Prior close outside its own band; current close back inside, still on same side of center.
+                  buy=c[j-1]<lower[j-1] and lower[j]<c[j]<mid[j]
+                  sell=c[j-1]>upper[j-1] and upper[j]>c[j]>mid[j]
+                  if buy:
+                      sig[j]=1;st[j]=min(l[j],l[j-1])-.25*a[j] if sm==0 else c[j]-2*a[j];tgt[j]=mid[j]
+                  elif sell:
+                      sig[j]=-1;st[j]=max(h[j],h[j-1])+.25*a[j] if sm==0 else c[j]+2*a[j];tgt[j]=mid[j]
+              return sig,st,tgt
+          # Confirm release and reentry causality with tiny deterministic examples.
+          c=np.array([10.,10.,10.,11.,12.]);inside=np.array([False,True,True,False,False])
+          sig,st=squeeze(c,inside,np.array([0.,1.,1.,2.,3.]),np.ones(5),2,True,2.)
+          assert np.flatnonzero(sig).tolist()==[3] and st[3]==9
+          c=np.array([10.,7.,9.,10.]);mid=np.full(4,10.);upper=np.full(4,12.);lower=np.full(4,8.)
+          sig,st,tgt=meanrev(c+1,c-1,c,mid,upper,lower,np.ones(4),np.ones(4)*10,20,0)
+          assert np.flatnonzero(sig).tolist()==[2] and st[2]==5.75 and tgt[2]==10
+          print("SIGNAL_TESTS_PASSED",flush=True)
+          @njit
+          def engine(op,hi,lo,cl,fund,sig,st,tgt,flat,n,rr,lev,cost,beg,end):
+              cash=1000.;peak=cash;dd=0.;side=0;qty=0.;ep=0.;before=0.;stop=0.;tp=0.
+              opens=0;closed=0;wins=0;losses=0;gp=0.;gl=0.;liq=0;fees=0.;funding=0.;slip=0.;longs=0;shorts=0;stops=0;targets=0;ambig=0;skipped=0;timed=0
+              fee=.0005*cost;skid=.0002*cost
+              for i in range(beg,end):
+                  old=side
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i];cash+=fc;funding+=fc
+                  if i%n==0 and i>beg and old==0 and cash>0:
+                      j=i//n-1;d=sig[j]
+                      if d!=0:
+                          fill=op[i]*(1+d*skid);risk=d*(fill-st[j])
+                          # If next open already crosses the stop, discard. No zero/negative target distance.
+                          if risk<=0 or not np.isfinite(risk) or (rr==0 and (not np.isfinite(tgt[j]) or d*(tgt[j]-fill)<=0)):skipped+=1
+                          else:
+                              side=d;before=cash;ep=fill;stop=st[j];tp=ep+side*rr*risk if rr>0 else tgt[j]
+                              qty=cash*lev/ep;ff=qty*ep*fee;cash-=ff;fees+=ff;slip+=qty*abs(ep-op[i]);opens+=1
+                              if side==1:longs+=1
+                              else:shorts+=1
+                  if side!=0:
+                      adverse=lo[i] if side==1 else hi[i];favorable=hi[i] if side==1 else lo[i]
+                      # Open-gap liquidation first; otherwise protective stop before target if both touched.
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1;closed+=1;losses+=1;gl+=before;cash=0.;dd=1.;side=0;break
+                      hitstop=side*(adverse-stop)<=0
+                      hittp=side*(favorable-tp)>=0
+                      gapstop=side*(op[i]-stop)<=0
+                      gaptp=side*(op[i]-tp)>=0
+                      # An existing take-profit order crossed at open fills at target (conservative, no gap improvement).
+                      # Same-entry bar uses the same deterministic adverse-first ordering.
+                      reason=0;raw=0.
+                      if gapstop:reason=1;raw=op[i]
+                      elif gaptp:reason=2;raw=tp
+                      elif flat[i]:reason=3;raw=op[i]
+                      elif hitstop:reason=1;raw=stop
+                      elif hittp:reason=2;raw=tp
+                      if hitstop and hittp and not gapstop and not gaptp:ambig+=1
+                      worst=raw if reason==1 or reason==3 else adverse
+                      # When target and liquidation could both occur, use adverse-first unless target crossed at open.
+                      if not gaptp and cash+side*qty*(worst-ep)<=.005*qty*worst:
+                          liq+=1;closed+=1;losses+=1;gl+=before;cash=0.;dd=1.;side=0;break
+                      if reason:
+                          px=raw*(1-side*skid);ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff;fees+=ff;slip+=qty*abs(px-raw)
+                          pnl=cash-before;closed+=1
+                          if pnl>0:wins+=1;gp+=pnl
+                          elif pnl<0:losses+=1;gl-=pnl
+                          if reason==1:stops+=1
+                          elif reason==2:targets+=1
+                          else:timed+=1
+                          side=0
+                  eq=cash+side*qty*(cl[i]-ep) if side!=0 else cash
+                  peak=max(peak,eq);dd=max(dd,1-eq/peak)
+              eq=cash+side*qty*(cl[end-1]-ep) if side!=0 else cash
+              return eq,dd,opens,closed,wins,losses,gp,gl,liq,fees,funding,slip,longs,shorts,stops,targets,ambig,skipped,timed,side!=0
+          rows=[]
+          def evaluate(symbol,family,key,sig,st,tgt,flat,n,rr,op,hi,lo,cl,fund,periods):
+              for lev,cost in itertools.product((1.,2.,3.,5.),(1.,2.)):
+                  for year,b,e in periods:
+                      z=engine(op,hi,lo,cl,fund,sig,st,flat,n,rr,lev,cost,b,e)
+                      d=dict(zip(("equity","dd","opens","closes","wins","losses","gp","gl","liq","fees","funding","slippage","longs","shorts","stops","targets","ambiguous","skipped","timed","open_end"),z))
+                      d.update(symbol=symbol,family=family,id=key,rr=rr,lev=lev,cost=cost,year=year,ret=z[0]/1000-1,pf=z[6]/z[7] if z[7] else np.nan,win_rate=z[4]/z[3] if z[3] else np.nan,payoff=(z[6]/z[4])/(z[7]/z[5]) if z[4] and z[5] else np.nan)
+                      rows.append(d)
+          for symbol in ("ETHUSDT","BTCUSDT"):
+              ts,k,fund=load(symbol)
+              op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+              years=[np.searchsorted(ts,int(pd.Timestamp(f"{y}-01-01",tz="UTC").timestamp()*1000)) for y in (2025,2026)]
+              periods=[("2025",years[0],years[1]),("2026_Jan_Oct",years[1],len(ts))]
+              flat=np.zeros(len(ts),np.bool_)
+              for n in (3,6,12,24):
+                  c=cl[n-1::n];h=hi.reshape(-1,n).max(axis=1);l=lo.reshape(-1,n).min(axis=1);a=atr(h,l,c)
+                  ax=adx(h,l,c);mom=momentum(h,l,c)
+                  pc=np.r_[c[0],c[:-1]];tr=np.maximum(h-l,np.maximum(abs(h-pc),abs(l-pc)));trmean=sma(tr,20)
+                  mid,upper,lower=bb(c,2.)
+                  empty=np.full(len(c),np.nan)
+                  for km,mr,acc,sm in itertools.product((1.5,2.),(3,6),(False,True),(1.5,2.5)):
+                      inside=(upper<mid+km*trmean)&(lower>mid-km*trmean)
+                      sig,st=squeeze(c,inside,mom,a,mr,acc,sm)
+                      s2,t2=squeeze(c[:1000],inside[:1000],mom[:1000],a[:1000],mr,acc,sm)
+                      assert np.array_equal(sig[:1000],s2) and np.allclose(st[:1000],t2,equal_nan=True)
+                      for rr in (2.,3.):
+                          key=f"{n*5}m-KC{km}-SQ{mr}-ACC{int(acc)}-ATR{sm}-R{rr}"
+                          evaluate(symbol,"S02",key,sig,st,empty,flat,n,rr,op,hi,lo,cl,fund,periods)
+                  for bm,limit,sm in itertools.product((2.,2.5),(0,20,25),(0,1)):
+                      mid,upper,lower=bb(c,bm)
+                      sig,st,tgt=meanrev(h,l,c,mid,upper,lower,a,ax,limit,sm)
+                      s2,t2,u2=meanrev(h[:1000],l[:1000],c[:1000],mid[:1000],upper[:1000],lower[:1000],a[:1000],ax[:1000],limit,sm)
+                      assert np.array_equal(sig[:1000],s2) and np.allclose(st[:1000],t2,equal_nan=True) and np.allclose(tgt[:1000],u2,equal_nan=True)
+                      for rr in (0.,1.5,2.):
+                          key=f"{n*5}m-BB{bm}-ADX{limit}-SL{sm}-{'MID' if rr==0 else 'R'+str(rr)}"
+                          evaluate(symbol,"S08",key,sig,st,tgt,flat,n,rr,op,hi,lo,cl,fund,periods)
+          df=pd.DataFrame(rows);assert len(df)==8704 and not df.duplicated(["symbol","family","id","lev","cost","year"]).any()
+          df.to_csv("annual.csv",index=False)
+          j=df.pivot(index=["family","symbol","id","lev"],columns=["year","cost"],values=["ret","equity","dd","pf","liq","opens","win_rate","payoff"])
+          rank=[]
+          for (family,symbol,lev),g in j.groupby(level=[0,1,3]):
+              a=g[("ret","2025",1.)];b=g[("ret","2026_Jan_Oct",1.)];x=g[("ret","2025",2.)];y=g[("ret","2026_Jan_Oct",2.)]
+              both=(a>0)&(b>0)&(x>0)&(y>0)&(g["liq"].max(axis=1)==0)
+              score=pd.DataFrame({"ret25":a,"ret26":b,"stress25":x,"stress26":y,"dd25":g[("dd","2025",1.)],"dd26":g[("dd","2026_Jan_Oct",1.)],"worstDD":g["dd"].max(axis=1),"minret":np.minimum(a,b),"n25":g[("opens","2025",1.)],"n26":g[("opens","2026_Jan_Oct",1.)],"pf25":g[("pf","2025",1.)],"pf26":g[("pf","2026_Jan_Oct",1.)],"win25":g[("win_rate","2025",1.)],"win26":g[("win_rate","2026_Jan_Oct",1.)],"liq":g["liq"].max(axis=1),"robust":both})
+              rank.append(score)
+              print("RANK",family,symbol,lev,"both",int(((a>0)&(b>0)).sum()),"robust",int(both.sum()),"count",len(g),flush=True)
+              print(score.sort_values(["robust","minret"],ascending=False).head(5).reset_index().to_string(index=False),flush=True)
+          pd.concat(rank).to_csv("rank.csv")
+          print("COMPLETE",len(df),flush=True)
+          
+          PY
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xz-squeeze-bollinger-research
+          path: |
+            annual.csv
+            rank.csv
+            backtest.py
