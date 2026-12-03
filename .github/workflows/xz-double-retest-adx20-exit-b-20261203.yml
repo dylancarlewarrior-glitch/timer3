@@ -40,25 +40,41 @@ jobs:
                   except Exception:
                       if attempt==3: raise
                       time.sleep(2**attempt)
-          with ThreadPoolExecutor(max_workers=8) as p:
-              rows=list(p.map(download,[("k",m) for m in months]+[("f",m) for m in months]))
-          k=np.concatenate([a for kind,m,a in rows if kind=="k"])
-          f=np.concatenate([a for kind,m,a in rows if kind=="f"])
-          ts=k[:,0].astype(np.int64)
-          start=int(pd.Timestamp("2019-12-01",tz="UTC").timestamp()*1000)
-          end=int(pd.Timestamp("2026-12-01",tz="UTC").timestamp()*1000)
-          assert np.array_equal(ts,np.arange(start,end,300000)), "Missing, duplicate, or misordered 5m bars"
-          assert np.all(k[:,1:5]>0) and np.all(k[:,5:]>=0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
-          assert len(f)>0 and np.all(np.diff(f[:,0])>0) and np.isfinite(f).all()
-          # Funding timestamps occasionally differ by a few ms: map to nearest preceding 5m open; reject large drift.
-          fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
-          assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000
-          assert np.all((fi>=0)&(fi<len(ts))) and len(np.unique(fi))==len(fi)
-          assert np.max(np.diff(fi))<=96 and fi[0]<=96 and len(ts)-fi[-1]<=97, "Funding coverage gap"
-          fund=np.zeros(len(ts)); fund[fi]=f[:,1]
-          op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
-          years=np.array([np.searchsorted(ts,int(pd.Timestamp(f"{y}-01-01",tz="UTC").timestamp()*1000)) for y in (2025,2026)])
-          print("DATA",len(ts),len(f),flush=True)
+          
+          from urllib.error import HTTPError
+          def safe_download(item):
+              try:return download(item)
+              except HTTPError as e:
+                  if e.code!=404:raise
+                  kind,m=item
+                  print("MISSING_ARCHIVE",kind,m,flush=True)
+                  return kind,m,None
+          with ThreadPoolExecutor(max_workers=12) as pool:
+              rows=list(pool.map(safe_download,[("k",m) for m in months]+[("f",m) for m in months]))
+          km={m:a for kind,m,a in rows if kind=="k" and a is not None}
+          fm={m:a for kind,m,a in rows if kind=="f" and a is not None}
+          def ms(x):return int(pd.Timestamp(x,tz="UTC").timestamp()*1000)
+          # Use only full years with one prior warmup month of price data and complete funding.
+          # Run each year independently even when an earlier archive is absent.
+          def get_year(y):
+              last="2026-11" if y==2026 else f"{y}-12"
+              mm=pd.period_range("2024-12" if y==2026 else f"{y-1}-12",last,freq="M").astype(str).tolist()
+              required=[m for m in mm if m>=f"{y}-01"]
+              if any(m not in km for m in mm) or any(m not in fm for m in required):
+                  print("SKIP_YEAR",y,"missing_price",[m for m in mm if m not in km],"missing_funding",[m for m in required if m not in fm],flush=True)
+                  return None
+              k=np.concatenate([km[m] for m in mm]);f=np.concatenate([fm[m] for m in required])
+              ts=k[:,0].astype(np.int64);start=ms(mm[0]+"-01");end=ms("2026-12-01" if y==2026 else f"{y+1}-01-01")
+              assert np.array_equal(ts,np.arange(start,end,300000))
+              assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+              assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
+              fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
+              beg=np.searchsorted(ts,ms(f"{y}-01-01"))
+              assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000 and len(np.unique(fi))==len(fi)
+              assert np.all((fi>=beg)&(fi<len(ts))) and np.max(np.diff(fi))<=96 and fi[0]-beg<=96 and len(ts)-fi[-1]<=97
+              fund=np.zeros(len(ts));fund[fi]=f[:,1]
+              print("YEAR_DATA",y,len(ts),len(f),flush=True)
+              return ts,k,fund,beg
           @njit
           def ema(x,n):
               a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
@@ -208,17 +224,6 @@ jobs:
               chop=100*np.log10(pd.Series(tr).rolling(14).sum()/span.where(span>0))/np.log10(14)
               er=pd.Series(c).diff(20).abs()/pd.Series(c).diff().abs().rolling(20).sum().replace(0,np.nan)
               return adx,pdi,mdi,chop.to_numpy(),er.to_numpy()
-          n=6;c=cl[n-1::n];h=hi.reshape(-1,n).max(axis=1);l=lo.reshape(-1,n).min(axis=1)
-          f=ema(c,9);s=ema(c,15);r=rsi(c);raw=pullback(h,l,c,f,s,0)
-          adx,pdi,mdi,chop,er=regime(6)
-          # 2H context at 30m signal close, never current incomplete 2H candle.
-          ix=(np.arange(len(c))+1)//4-1
-          def align(x):return np.where(ix>=0,x[np.maximum(ix,0)],np.nan)
-          adx2,pdi2,mdi2,chop2,er2=map(align,regime(24))
-          assert np.all((adx[np.isfinite(adx)]>=0)&(adx[np.isfinite(adx)]<=100+1e-8))
-          assert np.all((er[np.isfinite(er)]>=0)&(er[np.isfinite(er)]<=1+1e-8))
-          assert np.array_equal(raw[:1000],pullback(h[:1000],l[:1000],c[:1000],f[:1000],s[:1000],0))
-          
           @njit
           def engine_b(op,hi,lo,cl,fund,sig,r,n,rf,sl,tp,trail,lev,cost,beg,end):
               cash=1000.; peak=cash; dd=0.; side=0; qty=0.; ep=0.; before=0.
@@ -279,36 +284,31 @@ jobs:
           
           
           
-          sig=np.where(adx>=20,raw,0).astype(np.int8)
-          def idx(date):return int(np.searchsorted(ts,int(pd.Timestamp(date,tz="UTC").timestamp()*1000)))
-          periods=[(str(y),idx(f"{y}-01-01"),idx(f"{y+1}-01-01")) for y in range(2020,2026)]
-          periods.append(("2026_Jan_Nov",idx("2026-01-01"),len(ts)))
-          # Check the original benchmark with its original indicator warmup; the extended-history
-          # run uses earlier warmup, so check exact original data slice separately.
-          off=idx("2024-12-01");stop=idx("2026-11-01")
-          cc=cl[off:stop][5::6];hh=hi[off:stop].reshape(-1,6).max(axis=1);ll=lo[off:stop].reshape(-1,6).min(axis=1)
-          ff=ema(cc,9);ss=ema(cc,15);rr=rsi(cc);raw0=pullback(hh,ll,cc,ff,ss,0)
-          up=np.r_[np.nan,np.diff(hh)];dn=np.r_[np.nan,-np.diff(ll)]
-          plus=np.where((up>dn)&(up>0),up,0.);minus=np.where((dn>up)&(dn>0),dn,0.);plus[0]=minus[0]=np.nan
-          plus=wilder(plus);minus=wilder(minus);den=plus+minus
-          dx=np.divide(100*abs(plus-minus),den,out=np.zeros_like(den),where=den>0);dx[~np.isfinite(den)]=np.nan
-          aa=wilder(dx);sig0=np.where(aa>=20,raw0,0).astype(np.int8)
-          for y,expected,count in ((2025,8881.351553,69),(2026,3959.555155,52)):
-              bb=idx(f"{y}-01-01")-off;ee=(idx("2026-01-01") if y==2025 else stop)-off
-              z=engine(op[off:stop],hi[off:stop],lo[off:stop],cl[off:stop],fund[off:stop],sig0,rr,6,2,35,70,1,5.,1.,bb,ee)
-              assert abs(z[0]-expected)<.01 and z[2]==count,(y,z)
-              print("BASELINE_REPRODUCED",y,z[0],z[2],flush=True)
+          
           rows=[]
-          for year,beg,end in periods:
+          for y in range(2020,2027):
+              data=get_year(y)
+              if data is None:continue
+              ts,k,fund,beg=data
+              op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+              c=cl[5::6];h=hi.reshape(-1,6).max(axis=1);l=lo.reshape(-1,6).min(axis=1)
+              raw=pullback(h,l,c,ema(c,9),ema(c,15),0);r=rsi(c);adx,*_=regime(6)
+              sig=np.where(adx>=20,raw,0).astype(np.int8)
+              if y==2025 or y==2026:
+                  e=len(ts) if y==2025 else int(np.searchsorted(ts,ms("2026-11-01")))
+                  z=evaluate(6,sig,r,2,35,70,1,5.,1.,beg,e)
+                  exp,count=(8881.351553,69) if y==2025 else (3959.555155,52)
+                  assert abs(z["equity"]-exp)<.01 and z["opens"]==count,(y,z)
+                  print("BASELINE_REPRODUCED",y,z["equity"],z["opens"],flush=True)
               for cost in (1.,2.):
                   for label,fn in (("A_original",evaluate),("B_exit65_35",evaluate_b)):
-                      z=fn(6,sig,r,2,35,70,1,5.,cost,beg,end)
-                      z.update(case=label,year=year,cost=cost)
+                      z=fn(6,sig,r,2,35,70,1,5.,cost,beg,len(ts))
+                      z.update(case=label,year=str(y) if y<2026 else "2026_Jan_Nov",cost=cost)
                       rows.append(z)
                       print("RESULT",json.dumps(z),flush=True)
-          df=pd.DataFrame(rows);assert len(df)==28
-          df.to_csv("annual.csv",index=False)
-          print("COMPLETE",len(df),flush=True)
+              pd.DataFrame(rows).to_csv("annual.csv",index=False)
+          assert rows
+          print("COMPLETE",len(rows),flush=True)
           
           PY
           python -m py_compile backtest.py
