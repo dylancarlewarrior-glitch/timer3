@@ -1,0 +1,533 @@
+name: ADX20 market regime structural break G01-G08
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-double-retest-regime-break-g01-g08-20261203.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Research market behavior without modifying frozen strategy
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, itertools, json
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          months=pd.period_range("2020-12","2026-11",freq="M").astype(str).tolist()
+          from urllib.error import HTTPError
+          def archive(item):
+              sym,kind,m=item
+              path=(f"klines/{sym}/5m/{sym}-5m-{m}.zip" if kind=="k" else f"fundingRate/{sym}/{sym}-fundingRate-{m}.zip")
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=50) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z: df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      cols=[0,1,2,3,4,5,7,8,9,10] if kind=="k" else [0,2]
+                      arr=df.iloc[:,cols].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                      return sym,kind,m,arr
+                  except HTTPError as e:
+                      if e.code==404:return sym,kind,m,None
+                      if attempt==3:raise
+                      time.sleep(2**attempt)
+                  except Exception:
+                      if attempt==3:raise
+                      time.sleep(2**attempt)
+          def ms(x):return int(pd.Timestamp(x,tz="UTC").timestamp()*1000)
+          # Use only full years with one prior warmup month of price data and complete funding.
+          # Run each year independently even when an earlier archive is absent.
+          def get_year(y):
+              last="2026-11" if y==2026 else f"{y}-12"
+              mm=pd.period_range("2024-12" if y==2026 else f"{y-1}-12",last,freq="M").astype(str).tolist()
+              required=[m for m in mm if m>=f"{y}-01"]
+              if any(m not in km for m in mm) or any(m not in fm for m in required):
+                  print("SKIP_YEAR",y,"missing_price",[m for m in mm if m not in km],"missing_funding",[m for m in required if m not in fm],flush=True)
+                  return None
+              k=np.concatenate([km[m] for m in mm]);f=np.concatenate([fm[m] for m in required])
+              ts=k[:,0].astype(np.int64);start=ms(mm[0]+"-01");end=ms("2026-12-01" if y==2026 else f"{y+1}-01-01")
+              assert np.array_equal(ts,np.arange(start,end,300000))
+              assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+              assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
+              fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
+              beg=np.searchsorted(ts,ms(f"{y}-01-01"))
+              assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000 and len(np.unique(fi))==len(fi)
+              assert np.all((fi>=beg)&(fi<len(ts))) and np.max(np.diff(fi))<=96 and fi[0]-beg<=96 and len(ts)-fi[-1]<=97
+              fund=np.zeros(len(ts));fund[fi]=f[:,1]
+              print("YEAR_DATA",y,len(ts),len(f),flush=True)
+              return ts,k,fund,beg
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def rsi(x):
+              a=np.full(len(x),np.nan); g=0.; l=0.
+              for i in range(1,15):
+                  d=x[i]-x[i-1]; g+=max(d,0)/14; l+=max(-d,0)/14
+              for i in range(14,len(x)):
+                  if i>14:
+                      d=x[i]-x[i-1]; g=(g*13+max(d,0))/14; l=(l*13+max(-d,0))/14
+                  a[i]=100*g/(g+l) if g+l>0 else 50
+              return a
+          
+          @njit
+          def pullback(h,l,c,f,slow,line):
+              # A touch episode only begins after a fully detached candle.
+              # Every continuous cluster of touching candles counts once.
+              # Count exactly the second episode; only its first close beyond EMA9 qualifies.
+              sig=np.zeros(len(c),np.int8)
+              side=0; phase=0; count=0
+              for j in range(1,len(c)):
+                  if not np.isfinite(slow[j]) or not np.isfinite(slow[j-1]): continue
+                  current=1 if f[j]>slow[j] else (-1 if f[j]<slow[j] else 0)
+                  if current==0:
+                      side=0; phase=0; count=0; continue
+                  if current!=side:
+                      # Require a real observed crossover (including departure from equality).
+                      crossed=(current==1 and f[j-1]<=slow[j-1]) or (current==-1 and f[j-1]>=slow[j-1])
+                      side=current; phase=0 if crossed else 3; count=0
+                      continue
+                  if phase==3: continue
+                  # Compare the completed candle with the EMA value known at its opening.
+                  target=f[j-1] if line==0 else slow[j-1]
+                  detached=l[j]>f[j-1] if side==1 else h[j]<f[j-1]
+                  touch=l[j]<=target if side==1 else h[j]>=target
+                  reclaim=c[j]>f[j] if side==1 else c[j]<f[j]
+                  if phase==0:
+                      if detached: phase=1
+                  elif phase==1:
+                      if touch:
+                          count+=1; phase=2
+                          if count==2 and reclaim:
+                              sig[j]=side; phase=3
+                  elif phase==2:
+                      if count==2 and reclaim:
+                          sig[j]=side; phase=3
+                      elif detached:
+                          phase=1
+              return sig
+          
+          # Synthetic tests: cross, detach, first touch cluster, detach, second touch.
+          f=np.array([9.,11.,11.,11.,11.,11.,11.,11.,11.,11.])
+          slow=np.full(10,10.)
+          c=np.array([9.,12.,13.,10.8,11.5,13.,10.8,11.5,13.,11.5])
+          h=c+0.2; l=c-0.2
+          z=pullback(h,l,c,f,slow,0)
+          assert np.flatnonzero(z).tolist()==[7] and z[7]==1,z
+          z2=pullback(-l,-h,-c,-f,-slow,0)
+          assert np.array_equal(z2,-z),z2
+          # No fully detached candle between two touches -> no second entry.
+          l2=l.copy(); l2[4]=10.8; l2[5]=10.8
+          assert not np.any(pullback(h[:8],l2[:8],c[:8],f[:8],slow[:8],0))
+          print("PULLBACK_STATE_TESTS_PASSED",flush=True)
+          
+          @njit
+          def engine(op,hi,lo,cl,fund,sig,r,n,rf,sl,tp,trail,lev,cost,beg,end):
+              cash=1000.; peak=cash; dd=0.; side=0; qty=0.; ep=0.; before=0.
+              opens=0; closes=0; wins=0; losses=0; gp=0.; gl=0.; liq=0
+              fees=0.; funding=0.; slip=0.; longs=0; shorts=0; armed=False
+              fee=.0005*cost; skid=.0002*cost
+              for i in range(beg,end):
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i]; cash+=fc; funding+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  if i%n==0 and i>beg:
+                      j=i//n-1; old=side
+                      if side!=0:
+                          q=r[j] if side==1 else 100-r[j]
+                          close_now=q<=sl
+                          if trail==0: close_now=close_now or q>=tp
+                          else:
+                              if armed and q<=tp-10: close_now=True
+                              if q>=tp: armed=True
+                          if close_now:
+                              px=op[i]*(1-side*skid); ff=qty*px*fee
+                              cash+=side*qty*(px-ep)-ff; fees+=ff; slip+=qty*abs(px-op[i])
+                              pnl=cash-before; closes+=1
+                              if pnl>0: wins+=1; gp+=pnl
+                              elif pnl<0: losses+=1; gl-=pnl
+                              side=0
+                      if old==0 and side==0 and cash>0 and sig[j]!=0 and np.isfinite(r[j]):
+                          direction=sig[j]; q=r[j] if direction==1 else 100-r[j]
+                          prev=r[j-1] if direction==1 else 100-r[j-1]
+                          ok=rf==0 or (rf==1 and 50<=q<=65) or (rf==2 and 40<=q<=60 and q>prev) or (rf==3 and 45<=q<=65 and q>prev)
+                          # Do not open already at the chosen RSI exit threshold.
+                          if ok and sl<q<tp:
+                              side=direction; before=cash; ep=op[i]*(1+side*skid); qty=cash*lev/ep
+                              ff=qty*ep*fee; cash-=ff; fees+=ff; slip+=qty*abs(ep-op[i])
+                              opens+=1; armed=False
+                              if side==1: longs+=1
+                              else: shorts+=1
+                  if side!=0:
+                      worst=lo[i] if side==1 else hi[i]
+                      if cash+side*qty*(worst-ep)<=.005*qty*worst:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  eq=cash+side*qty*(cl[i]-ep) if side!=0 else cash
+                  peak=max(peak,eq); dd=max(dd,1-eq/peak)
+              equity=cash+side*qty*(cl[end-1]-ep) if side!=0 else cash
+              return equity,dd,opens,closes,wins,losses,gp,gl,liq,fees,funding,slip,longs,shorts,side!=0
+          
+          def evaluate(n,sig,r,rf,sl,tp,trail,lev,cost,beg,end):
+              z=engine(op,hi,lo,cl,fund,sig,r,n,rf,sl,tp,trail,lev,cost,beg,end)
+              a=dict(zip(("equity","dd","opens","closes","wins","losses","gross_profit","gross_loss","liquidations","fees","funding","slippage","longs","shorts","open_end"),z))
+              a["return"]=a["equity"]/1000-1
+              a["cagr"]=(a["equity"]/1000)**(288*365.25/(end-beg))-1
+              a["pf"]=a["gross_profit"]/a["gross_loss"] if a["gross_loss"] else np.nan
+              a["payoff"]=(a["gross_profit"]/a["wins"])/(a["gross_loss"]/a["losses"]) if a["wins"] and a["losses"] else np.nan
+              a["win_rate"]=a["wins"]/a["closes"] if a["closes"] else np.nan
+              return a
+          
+          
+          # Regime indicators evaluated on completed 30m or 2H bars only.
+          def wilder(x,n=14):
+              x=np.asarray(x,float); out=np.full(len(x),np.nan)
+              valid=np.flatnonzero(np.isfinite(x))
+              if len(valid)<n:return out
+              start=valid[0]; assert np.isfinite(x[start:]).all()
+              j=start+n-1;out[j]=x[start:j+1].mean()
+              for i in range(j+1,len(x)):out[i]=(out[i-1]*(n-1)+x[i])/n
+              return out
+          def regime(n):
+              c=cl[n-1::n];h=hi.reshape(-1,n).max(axis=1);l=lo.reshape(-1,n).min(axis=1)
+              pc=np.r_[np.nan,c[:-1]]
+              tr=np.maximum(h-l,np.maximum(abs(h-pc),abs(l-pc)))
+              tr[0]=h[0]-l[0]
+              up=np.r_[np.nan,np.diff(h)];dn=np.r_[np.nan,-np.diff(l)]
+              plus=np.where((up>dn)&(up>0),up,0.);minus=np.where((dn>up)&(dn>0),dn,0.)
+              plus[0]=minus[0]=np.nan
+              atr=wilder(tr);plus=wilder(plus);minus=wilder(minus)
+              den=plus+minus;dx=np.divide(100*abs(plus-minus),den,out=np.zeros_like(den),where=den>0);dx[~np.isfinite(den)]=np.nan
+              adx=wilder(dx);pdi=100*plus/atr;mdi=100*minus/atr
+              span=pd.Series(h).rolling(14).max()-pd.Series(l).rolling(14).min()
+              chop=100*np.log10(pd.Series(tr).rolling(14).sum()/span.where(span>0))/np.log10(14)
+              er=pd.Series(c).diff(20).abs()/pd.Series(c).diff().abs().rolling(20).sum().replace(0,np.nan)
+              return adx,pdi,mdi,chop.to_numpy(),er.to_numpy()
+          @njit
+          def engine_b(op,hi,lo,cl,fund,sig,r,n,rf,sl,tp,trail,lev,cost,beg,end):
+              cash=1000.; peak=cash; dd=0.; side=0; qty=0.; ep=0.; before=0.
+              opens=0; closes=0; wins=0; losses=0; gp=0.; gl=0.; liq=0
+              fees=0.; funding=0.; slip=0.; longs=0; shorts=0; armed=False
+              fee=.0005*cost; skid=.0002*cost
+              for i in range(beg,end):
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i]; cash+=fc; funding+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  if i%n==0 and i>beg:
+                      j=i//n-1; old=side
+                      if side!=0:
+                          q=r[j] if side==1 else 100-r[j]
+                          close_now=q<=sl
+                          if trail==0: close_now=close_now or q>=tp
+                          else:
+                              if armed and q<=tp-5: close_now=True
+                              if q>=tp: armed=True
+                          if close_now:
+                              px=op[i]*(1-side*skid); ff=qty*px*fee
+                              cash+=side*qty*(px-ep)-ff; fees+=ff; slip+=qty*abs(px-op[i])
+                              pnl=cash-before; closes+=1
+                              if pnl>0: wins+=1; gp+=pnl
+                              elif pnl<0: losses+=1; gl-=pnl
+                              side=0
+                      if old==0 and side==0 and cash>0 and sig[j]!=0 and np.isfinite(r[j]):
+                          direction=sig[j]; q=r[j] if direction==1 else 100-r[j]
+                          prev=r[j-1] if direction==1 else 100-r[j-1]
+                          ok=rf==0 or (rf==1 and 50<=q<=65) or (rf==2 and 40<=q<=60 and q>prev) or (rf==3 and 45<=q<=65 and q>prev)
+                          # Do not open already at the chosen RSI exit threshold.
+                          if ok and sl<q<tp:
+                              side=direction; before=cash; ep=op[i]*(1+side*skid); qty=cash*lev/ep
+                              ff=qty*ep*fee; cash-=ff; fees+=ff; slip+=qty*abs(ep-op[i])
+                              opens+=1; armed=False
+                              if side==1: longs+=1
+                              else: shorts+=1
+                  if side!=0:
+                      worst=lo[i] if side==1 else hi[i]
+                      if cash+side*qty*(worst-ep)<=.005*qty*worst:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  eq=cash+side*qty*(cl[i]-ep) if side!=0 else cash
+                  peak=max(peak,eq); dd=max(dd,1-eq/peak)
+              equity=cash+side*qty*(cl[end-1]-ep) if side!=0 else cash
+              return equity,dd,opens,closes,wins,losses,gp,gl,liq,fees,funding,slip,longs,shorts,side!=0
+          
+          
+          def evaluate_b(n,sig,r,rf,sl,tp,trail,lev,cost,beg,end):
+              z=engine_b(op,hi,lo,cl,fund,sig,r,n,rf,sl,tp,trail,lev,cost,beg,end)
+              a=dict(zip(("equity","dd","opens","closes","wins","losses","gross_profit","gross_loss","liquidations","fees","funding","slippage","longs","shorts","open_end"),z))
+              a["return"]=a["equity"]/1000-1
+              a["cagr"]=(a["equity"]/1000)**(288*365.25/(end-beg))-1
+              a["pf"]=a["gross_profit"]/a["gross_loss"] if a["gross_loss"] else np.nan
+              a["payoff"]=(a["gross_profit"]/a["wins"])/(a["gross_loss"]/a["losses"]) if a["wins"] and a["losses"] else np.nan
+              a["win_rate"]=a["wins"]/a["closes"] if a["closes"] else np.nan
+              return a
+          
+          
+          
+          
+          def stamp(i):return pd.Timestamp(int(ts[i]),unit="ms",tz="UTC").isoformat()
+          def replay(year,label,lev,drop,sig,beg,end):
+              cash=1000.;peak=cash;dd=0.;side=0;qty=0.;ep=0.;before=0.;armed=False;opens=0;liq=0
+              entry_i=0;entry_j=0;entry_fee=0.;facc=0.;mfe=0.;mae=0.;arm_i=-1;fee=.0005;skid=.0002
+              out=[]
+              def record(i,px,ff,reason):
+                  pnl=cash-before if reason!="OPEN_END" else cash+side*qty*(px-ep)-before
+                  rawgross=side*qty*((op[i] if reason!="OPEN_END" else px)-op[entry_i])
+                  gross=side*qty*(px-ep)
+                  assert abs(pnl-(gross-entry_fee-ff+facc))<1e-7
+                  j=entry_j;dir_rsi=r[j] if side==1 else 100-r[j]
+                  end_time=stamp(i)
+                  return dict(year=year,case=label,lev=lev,side="long" if side==1 else "short",entry=stamp(entry_i),exit=end_time,month=stamp(entry_i)[:7],entry_price=ep,exit_price=px,before=before,pnl=pnl,ret=pnl/before,logret=np.log1p(pnl/before),raw_return=rawgross/before,fee=(entry_fee+ff)/before,slip=(rawgross-gross)/before,funding=facc/before,reason=reason,hours=(i-entry_i)/12,mfe=mfe,mae=mae,armed=arm_i>=0,arm_hours=(arm_i-entry_i)/12 if arm_i>=0 else np.nan,giveback=mfe-side*(px/ep-1),adx=adx[j],rsi=dir_rsi,spread_atr=abs(f[j]-slow[j])/atr[j],atr_pct=atr[j]/c[j],ema200_aligned=bool(side*(c[j]-e200[j])>0),trend4_aligned=bool(side*trend4[j]>0),ema_age=age[j],chop=chop[j],er=er[j],exit_rsi=r[i//6-1] if reason!="OPEN_END" else np.nan)
+              for i in range(beg,end):
+                  if side:
+                      fc=-side*qty*op[i]*fund[i];cash+=fc;facc+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          cash=0.;dd=1.;liq+=1;side=0;break
+                  if i%6==0 and i>beg:
+                      j=i//6-1;old=side
+                      if side:
+                          q=r[j] if side==1 else 100-r[j]
+                          reason="RSI_STOP" if q<=35 else "RSI_TAKE" if armed and q<=70-drop else ""
+                          if q>=70 and not armed:armed=True;arm_i=i
+                          if reason:
+                              px=op[i]*(1-side*skid);ff=qty*px*fee;cash+=side*qty*(px-ep)-ff
+                              mfe=max(mfe,side*(px/ep-1));mae=max(mae,-side*(px/ep-1))
+                              out.append(record(i,px,ff,reason));side=0
+                      if old==0 and cash>0 and sig[j]!=0:
+                          d=int(sig[j]);q=r[j] if d==1 else 100-r[j];prev=r[j-1] if d==1 else 100-r[j-1]
+                          if 40<=q<=60 and q>prev:
+                              side=d;before=cash;ep=op[i]*(1+side*skid);qty=cash*lev/ep;entry_fee=qty*ep*fee;cash-=entry_fee;opens+=1;armed=False;arm_i=-1;entry_i=i;entry_j=j;facc=0.;mfe=0.;mae=0.
+                  if side:
+                      worst=lo[i] if side==1 else hi[i];best=hi[i] if side==1 else lo[i]
+                      mfe=max(mfe,side*(best/ep-1));mae=max(mae,-side*(worst/ep-1))
+                      if cash+side*qty*(worst-ep)<=.005*qty*worst:
+                          cash=0.;dd=1.;liq+=1;side=0;break
+                  eq=cash+side*qty*(cl[i]-ep) if side else cash
+                  peak=max(peak,eq);dd=max(dd,1-eq/peak)
+              equity=cash+side*qty*(cl[end-1]-ep) if side else cash
+              if side:out.append(record(end-1,cl[end-1],0.,"OPEN_END"))
+              assert liq==0 and len(out)==opens
+              assert abs(np.prod([1+x["ret"] for x in out])*1000-equity)<1e-7
+              return equity,dd,opens,out
+          def stats(g):
+              if len(g)==0:return {}
+              wins=g[g.ret>0];loss=g[g.ret<0]
+              return dict(n=len(g),wins=len(wins),losses=len(loss),win=float(len(wins)/len(g)),net_log=float(g.logret.sum()),mean_net=float(g.ret.mean()),mean_raw=float(g.raw_return.mean()),mean_fee=float(g.fee.mean()),mean_slip=float(g.slip.mean()),mean_funding=float(g.funding.mean()),mean_win=float(wins.ret.mean()) if len(wins) else None,mean_loss=float(loss.ret.mean()) if len(loss) else None,mean_mfe=float(g.mfe.mean()),mean_mae=float(g.mae.mean()),median_mfe=float(g.mfe.median()),median_mae=float(g.mae.median()),median_hours=float(g.hours.median()),median_giveback=float(g.giveback.median()),armed=int(g.armed.sum()),loss_after_mfe1=int(((g.ret<0)&(g.mfe>=.01)).sum()),loss_after_mfe2=int(((g.ret<0)&(g.mfe>=.02)).sum()),loss_after_mfe3=int(((g.ret<0)&(g.mfe>=.03)).sum()))
+          
+          # Research only. All original strategy signals, execution, costs and annual reset remain unchanged.
+          # G03/G04 event study: each touch episode is counted after fully detached candle.
+          # First and third episodes are separate observational controls, not altered live strategy.
+          @njit
+          def touches(h,l,c,f,slow,k):
+              sig=np.zeros(len(c),np.int8);side=phase=count=0
+              for j in range(1,len(c)):
+                  if not np.isfinite(slow[j]) or not np.isfinite(slow[j-1]):continue
+                  cur=1 if f[j]>slow[j] else -1 if f[j]<slow[j] else 0
+                  if cur==0:side=phase=count=0;continue
+                  if cur!=side:
+                      crossed=(cur==1 and f[j-1]<=slow[j-1]) or (cur==-1 and f[j-1]>=slow[j-1])
+                      side=cur;phase=0 if crossed else 3;count=0;continue
+                  if phase==3:continue
+                  detached=l[j]>f[j-1] if side==1 else h[j]<f[j-1]
+                  reclaim=c[j]>f[j] if side==1 else c[j]<f[j]
+                  if phase==0:
+                      if detached:phase=1
+                  elif phase==1:
+                      if not detached:
+                          count+=1;phase=2
+                          if count==k and reclaim:sig[j]=side;phase=3
+                  elif phase==2:
+                      if count==k and reclaim:sig[j]=side;phase=3
+                      elif detached:phase=1
+              return sig
+          def dump(tag,d):print(tag,json.dumps(d,default=lambda x:x.item() if hasattr(x,"item") else str(x)),flush=True)
+          def setup(k):
+              global op,hi,lo,cl,c,h,l,f,slow,r,adx,atr,e200,trend4,age,chop,er
+              op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+              c=cl[5::6];h=hi.reshape(-1,6).max(axis=1);l=lo.reshape(-1,6).min(axis=1)
+              f=ema(c,9);slow=ema(c,15);r=rsi(c)
+              adx,pdi,mdi,chop,er=regime(6)
+              pc=np.r_[c[0],c[:-1]];atr=wilder(np.maximum(h-l,np.maximum(abs(h-pc),abs(l-pc))))
+              e200=ema(c,200);c4=cl[47::48];e4=ema(c4,200);ii=(np.arange(len(c))+1)//8-1
+              trend4=np.where(ii>=0,(c4-e4)[np.maximum(ii,0)],np.nan)
+              age=np.zeros(len(c),int)
+              for j in range(1,len(c)):
+                  age[j]=age[j-1]+1 if np.sign(f[j]-slow[j])==np.sign(f[j-1]-slow[j-1]) else 0
+              raw=pullback(h,l,c,f,slow,0);assert np.array_equal(raw,touches(h,l,c,f,slow,2))
+              return np.where(adx>=20,raw,0).astype(np.int8)
+          anchors={2021:(110.06995655,61),2022:(94.00560442,73),2023:(575.72492543,100),2024:(64.86737438,71),2025:(8881.35155254,69),2026:(5683.48853060,55)}
+          alltr=[];annual=[];events=[];time_rows=[];warm=[];oi_requests=[]
+          for sym in ("ETHUSDT","BTCUSDT","SOLUSDT"):
+              with ThreadPoolExecutor(max_workers=12) as pool:
+                  arr=list(pool.map(archive,[(sym,kind,m) for kind in ("k","f") for m in months]))
+              km={m:a for _,kind,m,a in arr if kind=="k" and a is not None}
+              fm={m:a for _,kind,m,a in arr if kind=="f" and a is not None}
+              dump("COVERAGE",dict(symbol=sym,price_months=len(km),fund_months=len(fm),missing_price=[m for m in months if m not in km],missing_funding=[m for m in months if m not in fm]))
+              for y in range(2021,2027):
+                  data=get_year(y)
+                  if data is None:continue
+                  ts,k,fund,beg=data;sig=setup(k);end=len(ts)
+                  for lev in (1.,5.):
+                      z=evaluate(6,sig,r,2,35,70,1,lev,1.,beg,end)
+                      if sym=="ETHUSDT" and lev==5:
+                          assert abs(z["equity"]-anchors[y][0])<.01 and z["opens"]==anchors[y][1]
+                      annual.append(dict(symbol=sym,year=y,lev=lev,**z))
+                      if lev==1 and z["liquidations"]==0:
+                          eq,dd,n,out=replay(y,"A",lev,10,sig,beg,end)
+                          assert abs(eq-z["equity"])<1e-7 and abs(dd-z["dd"])<1e-10 and n==z["opens"]
+                          alltr.extend(dict(symbol=sym,**x) for x in out)
+                  # Annual liquidity and time-of-day structure, day-normalized 5m quote volume.
+                  v=k[beg:,6];nt=k[beg:,7];taker=k[beg:,9]
+                  assert np.all(v>=0) and np.all(taker>=0) and np.all(taker<=v+1e-4)
+                  dvol=v.reshape(-1,288);norm=np.divide(dvol,dvol.mean(axis=1,keepdims=True),out=np.zeros_like(dvol),where=dvol.mean(axis=1,keepdims=True)>0)
+                  ab=np.abs(np.log(cl[beg:]/op[beg:])).reshape(-1,288)
+                  minute=np.arange(288)*5
+                  for label,mask in (("hour",minute%60==0),("half_hour_only",minute%60==30),("other",minute%30!=0),("funding_8h_clock",minute%480==0),("other_hour", (minute%60==0)&(minute%480!=0))):
+                      time_rows.append(dict(symbol=sym,year=y,bucket=label,n=int(norm[:,mask].size),norm_volume=float(norm[:,mask].mean()),abs_return=float(ab[:,mask].mean()),daily_quote_median=float(np.median(dvol.sum(axis=1))),daily_trades_median=float(np.median(nt.reshape(-1,288).sum(axis=1))),taker_buy_share=float(taker.sum()/v.sum())))
+                  # Entry study independent of RSI exit and position occupancy; same known-at-entry filters.
+                  for count in (1,2,3):
+                      raw=touches(h,l,c,f,slow,count)
+                      for j in np.flatnonzero(raw):
+                          i=(j+1)*6;d=int(raw[j])
+                          if i<=beg or i+288>end or not np.isfinite(adx[j]) or adx[j]<20:continue
+                          q=r[j] if d==1 else 100-r[j];prev=r[j-1] if d==1 else 100-r[j-1]
+                          if not (40<=q<=60 and q>prev):continue
+                          px=op[i];risk=atr[j];assert risk>0
+                          e=dict(symbol=sym,year=y,touch=count,side=d,entry=stamp(i),adx=float(adx[j]),atr_pct=float(risk/px),rsi=float(q),spread_atr=float(abs(f[j]-slow[j])/risk))
+                          for hours in (1,2,4,8,24):
+                              endi=i+hours*12
+                              e[f"r{hours}"]=d*(cl[endi-1]/px-1)
+                              e[f"mfe{hours}"]=max(0.,d*((hi[i:endi].max() if d==1 else lo[i:endi].min())/px-1))
+                              e[f"mae{hours}"]=max(0.,-d*((lo[i:endi].min() if d==1 else hi[i:endi].max())/px-1))
+                          endi=i+96
+                          e["cross_reverse8"]=bool(np.any(d*(f[j+1:j+17]-slow[j+1:j+17])<=0))
+                          fav=np.flatnonzero(d*((hi[i:endi] if d==1 else lo[i:endi])-px)>=risk)
+                          adv=np.flatnonzero(d*((lo[i:endi] if d==1 else hi[i:endi])-px)<=-risk)
+                          ff=int(fav[0]) if len(fav) else 96;aa=int(adv[0]) if len(adv) else 96
+                          e["barrier8"]="favorable" if ff<aa else "adverse" if aa<ff else "neither" if ff==96 else "ambiguous"
+                          vv=k[i:endi,6];tt=k[i:endi,9]
+                          e["signed_taker8"]=d*(2*tt.sum()/vv.sum()-1) if vv.sum()>0 else np.nan
+                          e["signed_taker_pre"]=d*(2*k[i-96:i,9].sum()/k[i-96:i,6].sum()-1) if i>=96 and k[i-96:i,6].sum()>0 else np.nan
+                          e["volume_ratio8"]=float(vv.sum()/k[i-96:i,6].sum()) if i>=96 and k[i-96:i,6].sum()>0 else np.nan
+                          events.append(e)
+                  # G07: longer prehistory sensitivity, same yearly evaluation interval.
+                  if sym=="ETHUSDT":
+                      mm=pd.period_range("2020-12","2026-11" if y==2026 else f"{y}-12",freq="M").astype(str).tolist()
+                      kk=np.concatenate([km[m] for m in mm]);tts=kk[:,0].astype(np.int64)
+                      bb=np.searchsorted(tts,ms(f"{y}-01-01"));ff=np.zeros(len(tts));ff[bb:]=fund[beg:]
+                      assert np.array_equal(tts[bb:],ts[beg:])
+                      ts=tts;k=kk;fund=ff;ss=setup(k)
+                      for lev in (1.,5.):
+                          z=evaluate(6,ss,r,2,35,70,1,lev,1.,bb,len(tts))
+                          orig=next(x for x in annual if x["symbol"]==sym and x["year"]==y and x["lev"]==lev)
+                          warm.append(dict(year=y,lev=lev,equity=z["equity"],opens=z["opens"],original=orig["equity"],original_opens=orig["opens"]))
+                  dump("YEAR_DONE",dict(symbol=sym,year=y,events=len(events),trades=len(alltr)))
+              del km,fm,arr
+          ad=pd.DataFrame(annual);td=pd.DataFrame(alltr);ed=pd.DataFrame(events);tm=pd.DataFrame(time_rows);wd=pd.DataFrame(warm)
+          for d in (ad,td,ed,tm):d["period"]=np.where(d.year>=2025,"post","pre")
+          for name,d in (("annual",ad),("trades",td),("events",ed),("time",tm),("warmup",wd)):d.to_csv(name+".csv",index=False)
+          for _,x in ad.iterrows():dump("G02",dict(symbol=x.symbol,year=int(x.year),lev=x.lev,equity=x.equity,opens=int(x.opens),dd=x.dd,liq=int(x.liquidations)))
+          for (sym,period),g in td.groupby(["symbol","period"]):
+              dump("G02_TRADE",dict(symbol=sym,period=period,**stats(g)))
+          for (sym,period,count),g in ed.groupby(["symbol","period","touch"]):
+              d=dict(symbol=sym,period=period,touch=int(count),n=len(g),reverse8=float(g.cross_reverse8.mean()),fav8=float((g.barrier8=="favorable").mean()),adv8=float((g.barrier8=="adverse").mean()),ambiguous8=float((g.barrier8=="ambiguous").mean()),taker8=float(g.signed_taker8.mean()),taker_pre=float(g.signed_taker_pre.mean()),volume_ratio8=float(g.volume_ratio8.median()))
+              for hours in (1,2,4,8,24):
+                  d.update({f"r{hours}":float(g[f"r{hours}"].mean()),f"positive{hours}":float((g[f"r{hours}"]>0).mean()),f"mfe{hours}":float(g[f"mfe{hours}"].mean()),f"mae{hours}":float(g[f"mae{hours}"].mean())})
+              dump("G03_G04_G05",d)
+          for (sym,period,bucket),g in tm.groupby(["symbol","period","bucket"]):
+              dump("G06",dict(symbol=sym,period=period,bucket=bucket,n=int(g.n.sum()),norm_volume=float(np.average(g.norm_volume,weights=g.n)),abs_return=float(np.average(g.abs_return,weights=g.n)),daily_quote_median_years=float(g.daily_quote_median.median()),daily_trades_median_years=float(g.daily_trades_median.median()),taker_buy_share=float(g.taker_buy_share.mean())))
+          for x in warm:dump("G07_WARMUP",x)
+          # G05 OI: first eligible ETH second-touch event per calendar month (fixed rule).
+          # Public daily metrics archives may not exist in earlier periods. No imputation.
+          ee=ed[(ed.symbol=="ETHUSDT")&(ed.touch==2)].sort_values("entry").copy()
+          ee["month"]=ee.entry.str[:7];sample=ee.groupby("month",sort=True).head(1)
+          def fetch_metric(day):
+              url=f"https://data.binance.vision/data/futures/um/daily/metrics/ETHUSDT/ETHUSDT-metrics-{day}.zip"
+              try:
+                  with urllib.request.urlopen(url,timeout=25) as r:raw=r.read()
+                  with zipfile.ZipFile(io.BytesIO(raw)) as z:d=pd.read_csv(z.open(z.namelist()[0]))
+                  d["time"]=pd.to_datetime(d["create_time"],utc=True)
+                  d["oi"]=pd.to_numeric(d["sum_open_interest"],errors="coerce")
+                  return day,d[["time","oi"]].dropna()
+              except Exception as e:return day,None
+          dates=set()
+          for entry in sample.entry:
+              t=pd.Timestamp(entry)
+              for off in (-1,0,1):dates.add((t+pd.Timedelta(days=off)).strftime("%Y-%m-%d"))
+          with ThreadPoolExecutor(max_workers=12) as pool:metrics=dict(pool.map(fetch_metric,sorted(dates)))
+          oi=[]
+          for _,x in sample.iterrows():
+              t=pd.Timestamp(x.entry);keys=[(t+pd.Timedelta(days=i)).strftime("%Y-%m-%d") for i in (-1,0,1)]
+              ds=[metrics[k] for k in keys if metrics[k] is not None]
+              if not ds:continue
+              d=pd.concat(ds).sort_values("time").drop_duplicates("time")
+              # use last observation at or before t-10m, then t+8h-10m; no future data in start
+              vals=[]
+              for when in (t-pd.Timedelta(hours=8,minutes=10),t-pd.Timedelta(minutes=10),t+pd.Timedelta(hours=8,minutes=-10)):
+                  z=d[d.time<=when]
+                  if len(z)==0 or when-z.iloc[-1].time>pd.Timedelta(minutes=15):break
+                  vals.append(float(z.iloc[-1].oi))
+              if len(vals)==3 and min(vals)>0:
+                  oi.append(dict(entry=x.entry,year=int(x.year),period=x.period,side=int(x.side),pre=vals[1]/vals[0]-1,post=vals[2]/vals[1]-1,r8=x.r8))
+          od=pd.DataFrame(oi,columns=["entry","year","period","side","pre","post","r8"]);od.to_csv("oi_sample.csv",index=False)
+          for period,g in sample.groupby("period"):
+              z=od[od.period==period]
+              dump("G05_OI",dict(period=period,requested=len(g),available=len(z),mean_pre=float(z.pre.mean()) if len(z) else None,mean_post=float(z.post.mean()) if len(z) else None,median_post=float(z.post.median()) if len(z) else None))
+          # G01 and G08: aggregate actual original 1x trade log returns by entry month,
+          # no-trade months zero. Annual open-end valuations included, not mark-to-market monthly.
+          eth=td[td.symbol=="ETHUSDT"].copy()
+          idx=pd.period_range("2021-01","2026-11",freq="M").astype(str)
+          monthly=eth.groupby("month").agg(n=("ret","size"),net_log=("logret","sum"),mean_net=("ret","mean")).reindex(idx)
+          monthly[["n","net_log"]]=monthly[["n","net_log"]].fillna(0);monthly.to_csv("monthly.csv",index_label="month")
+          for m,x in monthly.iterrows():dump("G01",dict(month=m,n=int(x.n),ret=float(np.expm1(x.net_log))))
+          x=monthly.net_log.to_numpy()
+          def effect(x,k):return float(x[k:].mean()-x[:k].mean())
+          def tstat(x,k):
+              a,b=x[:k],x[k:]
+              se=np.sqrt(a.var(ddof=1)/len(a)+b.var(ddof=1)/len(b))
+              return (b.mean()-a.mean())/se if se>0 else 0.
+          cuts=range(12,len(x)-11);fixed=48
+          best=max(cuts,key=lambda k:abs(tstat(x,k)))
+          rng=np.random.default_rng(20261203)
+          # circular moving-block bootstrap under no change, recentered monthly series;
+          # scan-adjusted max statistic. 3 and 6 month blocks as sensitivity.
+          for block in (3,6):
+              vals=[];scans=[]
+              for _ in range(5000):
+                  starts=rng.integers(0,len(x),size=int(np.ceil(len(x)/block)))
+                  z=x[(starts[:,None]+np.arange(block))%len(x)].ravel()[:len(x)]
+                  vals.append(abs(tstat(z,fixed)));scans.append(max(abs(tstat(z,k)) for k in cuts))
+              dump("G08_BREAK",dict(block=block,n_months=len(x),fixed_month=idx[fixed],fixed_effect=effect(x,fixed),fixed_t=float(tstat(x,fixed)),fixed_p=float((1+np.sum(np.array(vals)>=abs(tstat(x,fixed))))/5001),best_month=idx[best],best_t=float(tstat(x,best)),scan_p=float((1+np.sum(np.array(scans)>=abs(tstat(x,best))))/5001)))
+          # G08 signal horizon comparisons within overlapping observable ATR/ADX/side strata.
+          # Direct standardization on pre distribution; descriptive, not causal.
+          g=ed[(ed.symbol=="ETHUSDT")&(ed.touch==2)].copy()
+          g["atr_bin"]=pd.cut(g.atr_pct,[0,.004,.006,.01,np.inf]);g["adx_bin"]=pd.cut(g.adx,[20,25,30,40,np.inf],include_lowest=True)
+          strata=[]
+          for key,z in g.groupby(["atr_bin","adx_bin","side"],observed=True):
+              pre=z[z.period=="pre"];post=z[z.period=="post"]
+              if min(len(pre),len(post))<5:continue
+              strata.append(dict(npre=len(pre),npost=len(post),pre=float(pre.r8.mean()),post=float(post.r8.mean()),pre_mae=float(pre.mae8.mean()),post_mae=float(post.mae8.mean())))
+          if strata:
+              w=np.array([s["npre"] for s in strata]);dump("G08_MATCH",dict(strata=len(strata),covered_pre=int(w.sum()),covered_post=sum(s["npost"] for s in strata),pre=float(np.average([s["pre"] for s in strata],weights=w)),post=float(np.average([s["post"] for s in strata],weights=w)),pre_mae=float(np.average([s["pre_mae"] for s in strata],weights=w)),post_mae=float(np.average([s["post_mae"] for s in strata],weights=w))))
+          print("COMPLETE",len(ad),len(td),len(ed),len(od),flush=True)
+          
+          PY
+          python -m py_compile backtest.py
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xz-adx20-regime-break-g01-g08
+          path: |
+            *.csv
+            backtest.py
