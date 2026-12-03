@@ -55,7 +55,28 @@ jobs:
                   return None
               k=np.concatenate([km[m] for m in mm]);f=np.concatenate([fm[m] for m in required])
               ts=k[:,0].astype(np.int64);start=ms(mm[0]+"-01");end=ms("2026-12-01" if y==2026 else f"{y+1}-01-01")
-              assert np.array_equal(ts,np.arange(start,end,300000))
+              expected=np.arange(start,end,300000)
+              if not np.array_equal(ts,expected):
+                  missing=np.setdiff1d(expected,ts);extra=np.setdiff1d(ts,expected)
+                  print("DATA_GAP",sym,y,"missing",len(missing),"extra",len(extra),"duplicate",len(ts)-len(np.unique(ts)),"first_missing",[pd.Timestamp(int(t),unit="ms",tz="UTC").isoformat() for t in missing[:8]],flush=True)
+                  # Attempt original daily archive repair for missing dates, never forward-fill.
+                  if sym=="SOLUSDT" and len(missing) and not len(extra) and len(ts)==len(np.unique(ts)):
+                      days=sorted(set(pd.to_datetime(missing,unit="ms",utc=True).strftime("%Y-%m-%d")))
+                      adds=[]
+                      for day in days:
+                          url=f"https://data.binance.vision/data/futures/um/daily/klines/{sym}/5m/{sym}-5m-{day}.zip"
+                          try:
+                              with urllib.request.urlopen(url,timeout=25) as r:raw=r.read()
+                              with zipfile.ZipFile(io.BytesIO(raw)) as z:d=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                              d=d.iloc[:,[0,1,2,3,4,5,7,8,9,10]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                              adds.append(d[np.isin(d[:,0].astype(np.int64),missing)])
+                          except Exception as e:print("DAILY_REPAIR_UNAVAILABLE",day,str(e),flush=True)
+                      if adds:
+                          k=np.concatenate([k]+adds);k=k[np.argsort(k[:,0])];ts=k[:,0].astype(np.int64)
+                  if not np.array_equal(ts,expected):
+                      if sym=="ETHUSDT":raise AssertionError("ETH data gap")
+                      print("SKIP_INCOMPLETE_YEAR",sym,y,flush=True);return None
+                  print("DAILY_REPAIR_OK",sym,y,flush=True)
               assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
               assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
               fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
@@ -374,7 +395,10 @@ jobs:
               fm={m:a for _,kind,m,a in arr if kind=="f" and a is not None}
               dump("COVERAGE",dict(symbol=sym,price_months=len(km),fund_months=len(fm),missing_price=[m for m in months if m not in km],missing_funding=[m for m in months if m not in fm]))
               for y in range(2021,2027):
-                  data=get_year(y)
+                  try:data=get_year(y)
+                  except AssertionError as e:
+                      if sym=="ETHUSDT":raise
+                      print("SKIP_INCOMPLETE_YEAR",sym,y,"validation",repr(e),flush=True);continue
                   if data is None:continue
                   ts,k,fund,beg=data;sig=setup(k);end=len(ts)
                   for lev in (1.,5.):
