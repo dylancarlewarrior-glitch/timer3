@@ -38,6 +38,8 @@ class Sleeve:
     opens: int = 0
     closes: int = 0
     last_ts: int = -1
+    last_exit_ts: int = -1
+    last_funding_ts: int = -1
 
 class PaperBook:
     def __init__(self, path, fee="0.0005", slip="0.0002"):
@@ -100,10 +102,13 @@ class PaperBook:
             st=json.loads(json.dumps(self.state)); s=st["sleeves"][strategy]
             if ts<s["last_ts"]:raise ValueError("out-of-order event")
             result={"status":"applied","action":action,"strategy":strategy}
-            if action=="open":
+            if action=="close" and s["side"] and self._risk(s,px):
+                result["status"]="liquidated"
+                s["last_exit_ts"]=ts
+            elif action=="open":
                 if side not in (-1,1) or (strategy=="WilliamsShort" and side!= -1):
                     raise ValueError("invalid direction")
-                if s["frozen"] or s["side"] or dec(s["cash"])<=0 or ts==s["last_ts"]:
+                if s["frozen"] or s["side"] or dec(s["cash"])<=0 or ts==s.get("last_exit_ts",-1):
                     result["status"]="rejected"
                 else:
                     before=dec(s["cash"]);fill=px*(1+side*self.slip);qty=before*dec(s["leverage"])/fill
@@ -117,12 +122,17 @@ class PaperBook:
                     if side!=s["side"]:raise ValueError("close side mismatch")
                     qty=dec(s["qty"]);fill=px*(1-side*self.slip)
                     cash=dec(s["cash"])+side*qty*(fill-dec(s["entry"]))-qty*fill*self.fee
-                    s.update(cash=str(max(cash,D(0))),side=0,qty="0",entry="0",closes=s["closes"]+1)
+                    s.update(cash=str(max(cash,D(0))),side=0,qty="0",entry="0",closes=s["closes"]+1,last_exit_ts=ts)
                     if cash<=0:s.update(frozen=True,dd="1")
                     result.update(fill=str(fill),pnl=str(dec(s["cash"])-dec(s["before"])))
-            elif action=="funding" and s["side"]:
-                s["cash"]=str(dec(s["cash"])-s["side"]*dec(s["qty"])*px*fr)
-            if self._risk(s,px):result["status"]="liquidated"
+            elif action=="funding":
+                if ts==s.get("last_funding_ts",-1):result["status"]="rejected"
+                else:
+                    if s["side"]:s["cash"]=str(dec(s["cash"])-s["side"]*dec(s["qty"])*px*fr)
+                    s["last_funding_ts"]=ts
+            if self._risk(s,px):
+                result["status"]="liquidated"
+                s["last_exit_ts"]=ts
             s["last_ts"]=ts
             result["equity"]=str(self.equity(s,px))
             st["events"][event_id]={"payload":payload,"result":result}
