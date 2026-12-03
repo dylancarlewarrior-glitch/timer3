@@ -89,7 +89,7 @@ jobs:
                           with zipfile.ZipFile(io.BytesIO(raw)) as z:d=pd.read_csv(z.open(z.namelist()[0]))
                           assert {"create_time","symbol","sum_open_interest"}.issubset(d.columns)
                           assert (d["symbol"]==symbol).all()
-                          stamp=pd.to_datetime(d["create_time"],utc=True,format="mixed",errors="raise").astype("int64").to_numpy()//1000000
+                          stamp=pd.to_datetime(d["create_time"],utc=True,format="mixed",errors="raise").astype("datetime64[ns, UTC]").astype("int64").to_numpy()//1000000
                           oi=pd.to_numeric(d["sum_open_interest"],errors="coerce").to_numpy(float)
                           return pd.DataFrame({"stamp":stamp,"oi":oi}),day,None
                       except HTTPError as ex:
