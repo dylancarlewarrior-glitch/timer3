@@ -1,0 +1,279 @@
+name: EMA120 divergence 1H B RSI exits D01-D06
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-ema120-rsi-divergence-exit-20261204.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Compare six RSI exit settings with frozen 1H B reference
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, itertools, json
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          months=pd.period_range("2020-12","2026-11",freq="M").astype(str).tolist()
+          def download(item):
+              kind,m=item
+              path=(f"klines/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}/5m/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}-5m-{m}.zip" if kind in ("k","b") else f"fundingRate/ETHUSDT/ETHUSDT-fundingRate-{m}.zip")
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=50) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z: df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      if kind in ("k","b"):
+                          a=df.iloc[:,[0,1,2,3,4,5,7]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                          return kind,m,a
+                      a=df.iloc[:,[0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                      return kind,m,a
+                  except Exception:
+                      if attempt==3: raise
+                      time.sleep(2**attempt)
+          
+          from urllib.error import HTTPError
+          def safe_download(item):
+              try:return download(item)
+              except HTTPError as e:
+                  if e.code!=404:raise
+                  kind,m=item
+                  print("MISSING_ARCHIVE",kind,m,flush=True)
+                  return kind,m,None
+          with ThreadPoolExecutor(max_workers=12) as pool:
+              rows=list(pool.map(safe_download,[("k",m) for m in months]+[("f",m) for m in months]))
+          km={m:a for kind,m,a in rows if kind=="k" and a is not None}
+          fm={m:a for kind,m,a in rows if kind=="f" and a is not None}
+          def ms(x):return int(pd.Timestamp(x,tz="UTC").timestamp()*1000)
+          # Use only full years with one prior warmup month of price data and complete funding.
+          # Run each year independently even when an earlier archive is absent.
+          def get_year(y):
+              last="2026-11" if y==2026 else f"{y}-12"
+              mm=pd.period_range("2024-12" if y==2026 else f"{y-1}-12",last,freq="M").astype(str).tolist()
+              required=[m for m in mm if m>=f"{y}-01"]
+              if any(m not in km for m in mm) or any(m not in fm for m in required):
+                  print("SKIP_YEAR",y,"missing_price",[m for m in mm if m not in km],"missing_funding",[m for m in required if m not in fm],flush=True)
+                  return None
+              k=np.concatenate([km[m] for m in mm]);f=np.concatenate([fm[m] for m in required])
+              ts=k[:,0].astype(np.int64);start=ms(mm[0]+"-01");end=ms("2026-12-01" if y==2026 else f"{y+1}-01-01")
+              assert np.array_equal(ts,np.arange(start,end,300000))
+              assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+              assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
+              fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
+              beg=np.searchsorted(ts,ms(f"{y}-01-01"))
+              assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000 and len(np.unique(fi))==len(fi)
+              assert np.all((fi>=beg)&(fi<len(ts))) and np.max(np.diff(fi))<=96 and fi[0]-beg<=96 and len(ts)-fi[-1]<=97
+              fund=np.zeros(len(ts));fund[fi]=f[:,1]
+              print("YEAR_DATA",y,len(ts),len(f),flush=True)
+              return ts,k,fund,beg
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def rsi(x):
+              a=np.full(len(x),np.nan); g=0.; l=0.
+              for i in range(1,15):
+                  d=x[i]-x[i-1]; g+=max(d,0)/14; l+=max(-d,0)/14
+              for i in range(14,len(x)):
+                  if i>14:
+                      d=x[i]-x[i-1]; g=(g*13+max(d,0))/14; l=(l*13+max(-d,0))/14
+                  a[i]=100*g/(g+l) if g+l>0 else 50
+              return a
+          
+          
+          # Regular price-pivot divergence, confirmed after 2 right bars.
+          # First pivot RSI >60 / <40; second RSI lower / higher at corresponding price pivot.
+          # Both pivots and confirmation must remain on the same EMA side.
+          # Adjacent pivots separated by 3..48 bars. Pending setup valid 48 bars after confirmation.
+          # No new entry when RSI already reached target, no reuse after first EMA cross.
+          @njit
+          def divergence(h,l,c,e,r,expiry):
+              N=len(c);sig=np.zeros(N,np.int8);level=np.full(N,np.nan)
+              side=0;prev=-1;pending=0;confirmed=-1;stop=np.nan
+              setups=0;expired=0;crosses=0
+              for j in range(4,N):
+                  if not np.isfinite(e[j]) or not np.isfinite(r[j]):continue
+                  cur=1 if c[j]>e[j] else (-1 if c[j]<e[j] else 0)
+                  if pending!=0:
+                      if j-confirmed>expiry:
+                          pending=0;expired+=1
+                      elif cur==-pending:
+                          crosses+=1
+                          if (cur==-1 and r[j]>30) or (cur==1 and r[j]<70):
+                              sig[j]=cur;level[j]=stop
+                          pending=0
+                      elif (pending==1 and h[j]>stop) or (pending==-1 and l[j]<stop):
+                          # A new extreme invalidates the old divergence until a fresh pair is confirmed.
+                          pending=0
+                  if cur!=side:
+                      prev=-1;side=cur;pending=0
+                  if cur==0:continue
+                  k=j-2
+                  # Confirm pivot only when all five closes belong to the same EMA regime.
+                  ok=True
+                  for u in range(k-2,j+1):
+                      if not np.isfinite(e[u]) or cur*(c[u]-e[u])<=0:ok=False
+                  if not ok:continue
+                  if cur==1:
+                      pivot=h[k]>h[k-1] and h[k]>h[k-2] and h[k]>=h[k+1] and h[k]>=h[k+2]
+                  else:
+                      pivot=l[k]<l[k-1] and l[k]<l[k-2] and l[k]<=l[k+1] and l[k]<=l[k+2]
+                  if not pivot:continue
+                  if prev>=0 and 3<=k-prev<=48:
+                      if cur==1 and h[k]>h[prev] and r[prev]>60 and r[k]<r[prev]:
+                          pending=1;confirmed=j;stop=h[k];setups+=1
+                      elif cur==-1 and l[k]<l[prev] and r[prev]<40 and r[k]>r[prev]:
+                          pending=-1;confirmed=j;stop=l[k];setups+=1
+                  prev=k
+              return sig,level,setups,expired,crosses
+          
+          # Symmetry, confirmed pivot, no future leak, expiry and skip already-at-target.
+          h=np.array([101.,102.,105.,102.,101.,102.,103.,108.,104.,103.,102.,98.,97.,96.])
+          l=h-1.;c=h-.5;e=np.full(len(h),100.);r=np.array([50.,55.,73.,55.,51.,54.,59.,64.,58.,55.,48.,42.,38.,35.])
+          z,st,_,_,_=divergence(h,l,c,e,r,48)
+          assert np.flatnonzero(z).tolist()==[11] and z[11]==-1 and st[11]==108.
+          z2,st2,_,_,_=divergence(200-l,200-h,200-c,200-e,100-r,48)
+          assert np.array_equal(z2,-z) and st2[11]==92.
+          assert not np.any(divergence(h[:10],l[:10],c[:10],e[:10],r[:10],48)[0])
+          assert not np.any(divergence(h,l,c,e,r,1)[0])
+          r2=r.copy();r2[11]=29
+          assert not np.any(divergence(h,l,c,e,r2,48)[0])
+          print("DIVERGENCE_TESTS_PASSED",flush=True)
+          
+          @njit
+          def atr14(h,l,c):
+              a=np.full(len(c),np.nan);s=0.
+              for j in range(len(c)):
+                  tr=h[j]-l[j]
+                  if j>0:tr=max(tr,abs(h[j]-c[j-1]),abs(l[j]-c[j-1]))
+                  if j<14:
+                      s+=tr
+                      if j==13:a[j]=s/14
+                  else:a[j]=(13*a[j-1]+tr)/14
+              return a
+          
+          @njit
+          def run(op,hi,lo,cl,fund,c,e,r,atr,sig,level,n,mode,tp,trail,lev,cost,beg,end):
+              cash=1000.;peak=cash;dd=0.;side=0;qty=0.;ep=0.;before=0.;stop=np.nan
+              opens=0;closes=0;wins=0;losses=0;gp=0.;gl=0.;liq=0
+              fees=0.;funding=0.;slip=0.;longs=0;shorts=0
+              fee=.0005*cost;skid=.0002*cost
+              stops=0;targets=0;skips=0;hold=0;entry_i=0;armed=False
+              for i in range(beg,end):
+                  old=side
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i];cash+=fc;funding+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1;closes+=1;losses+=1;gl+=before;cash=0.;dd=1.;side=0;break
+                      # EMA stop/RSI target evaluated on completed timeframe bar; price stops on 5m.
+                      out=False;why=0;rawpx=op[i]
+                      if mode!=0 and side*(op[i]-stop)<=0:
+                          out=True;why=1
+                      elif i%n==0 and i>beg:
+                          j=i//n-1
+                          if mode==0 and side*(c[j]-e[j])<0:
+                              out=True;why=1
+                          else:
+                              q=r[j] if side==1 else 100-r[j]
+                              if trail:
+                                  if armed and q<=tp-10:out=True;why=2
+                                  if q>tp:armed=True
+                              elif q>tp:out=True;why=2
+                      if out:
+                          px=rawpx*(1-side*skid);ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff;fees+=ff;slip+=qty*abs(px-rawpx)
+                          pnl=cash-before;closes+=1;hold+=i-entry_i
+                          if pnl>0:wins+=1;gp+=pnl
+                          elif pnl<0:losses+=1;gl-=pnl
+                          if why==1:stops+=1
+                          else:targets+=1
+                          side=0
+                  if i%n==0 and i>beg and old==0 and side==0 and cash>0:
+                      j=i//n-1;d=sig[j]
+                      if d!=0:
+                          px=op[i]*(1+d*skid)
+                          sp=level[j] if mode==1 else (px-d*1.5*atr[j] if mode==2 else np.nan)
+                          if (mode==0 or d*(px-sp)>0) and (r[j] if d==1 else 100-r[j])<=tp:
+                              side=d;stop=sp;ep=px;before=cash;armed=False;qty=cash*lev/ep;ff=qty*ep*fee
+                              cash-=ff;fees+=ff;slip+=qty*abs(ep-op[i]);opens+=1;entry_i=i
+                              if d==1:longs+=1
+                              else:shorts+=1
+                          else:skips+=1
+                  if side!=0:
+                      worst=lo[i] if side==1 else hi[i]
+                      # For intrabar stop, compare with liquidation threshold in price order.
+                      # Stop before liquidation if encountered sooner; gaps checked at open above.
+                      hit=mode!=0 and side*(worst-stop)<=0
+                      rawpx=stop
+                      if hit:
+                          # If newly entered beyond stop due to gap/slippage, conservative open fill.
+                          if side*(op[i]-stop)<0:rawpx=op[i]
+                      check=rawpx if hit else worst
+                      if cash+side*qty*(check-ep)<=.005*qty*check:
+                          liq+=1;closes+=1;losses+=1;gl+=before;cash=0.;dd=1.;side=0;break
+                      if hit:
+                          px=rawpx*(1-side*skid);ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff;fees+=ff;slip+=qty*abs(px-rawpx)
+                          pnl=cash-before;closes+=1;hold+=i-entry_i;stops+=1
+                          if pnl>0:wins+=1;gp+=pnl
+                          elif pnl<0:losses+=1;gl-=pnl
+                          side=0
+                  eq=cash+side*qty*(cl[i]-ep) if side else cash
+                  peak=max(peak,eq);dd=max(dd,1-eq/peak)
+              equity=cash+side*qty*(cl[end-1]-ep) if side else cash
+              return equity,dd,opens,closes,wins,losses,gp,gl,liq,fees,funding,slip,longs,shorts,side!=0,stops,targets,skips,hold
+          
+          keys=("equity","dd","opens","closes","wins","losses","gross_profit","gross_loss","liq","fees","funding","slippage","longs","shorts","open_end","stops","targets","skips","hold")
+          
+          # All variants use original 1H B divergence signals. For lower targets skip
+          # entries already beyond the chosen exit threshold; compare same-entry sensitivity separately.
+          cases=(("D01",70,False),("D02",65,False),("D03",60,False),("D04",75,False),("D05",80,False),("D06",70,True))
+          anchors={2021:(1049.22,30),2022:(1811.41,38),2023:(1116.03,23),2024:(819.64,18),2025:(1151.99,24),2026:(1136.89,24)}
+          rows=[]
+          for y in range(2021,2027):
+              ts,k,fund,beg=get_year(y)
+              op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+              n=12;c=cl[n-1::n];h=hi.reshape(-1,n).max(axis=1);l=lo.reshape(-1,n).min(axis=1)
+              e=ema(c,120);r=rsi(c);atr=atr14(h,l,c)
+              sig,level,_,_,_=divergence(h,l,c,e,r,48)
+              for name,tp,trail in cases:
+                  for lev in (1.,3.,5.):
+                      for cost in (1.,2.):
+                          a=dict(zip(keys,run(op,hi,lo,cl,fund,c,e,r,atr,sig,level,n,1,tp,trail,lev,cost,beg,len(ts))))
+                          assert a["opens"]==a["closes"]+int(a["open_end"]) and a["closes"]==a["stops"]+a["targets"]+a["liq"]
+                          if name=="D01" and lev==1 and cost==1:
+                              assert abs(a["equity"]-anchors[y][0])<.02 and a["opens"]==anchors[y][1],(y,a)
+                          a.update(year=y,case=name,tp=tp,trail=trail,lev=lev,cost=cost)
+                          a["ret"]=a["equity"]/1000-1
+                          a["win"]=a["wins"]/a["closes"] if a["closes"] else None
+                          a["pf"]=a["gross_profit"]/a["gross_loss"] if a["gross_loss"] else None
+                          rows.append(a)
+              pd.DataFrame(rows).to_csv("annual.csv",index=False)
+          df=pd.DataFrame(rows)
+          for (case,lev,cost),g in df.groupby(["case","lev","cost"]):
+              d=dict(case=case,lev=lev,cost=cost,ret=g.ret.tolist(),equity=g.equity.tolist(),dd=g.dd.tolist(),opens=g.opens.tolist(),win=g.win.tolist(),liq=g.liq.tolist(),open_end=g.open_end.tolist(),mean=float(g.ret.mean()),positive=int((g.ret>0).sum()),maxdd=float(g.dd.max()),total_opens=int(g.opens.sum()),stops=int(g.stops.sum()),targets=int(g.targets.sum()),skips=int(g.skips.sum()),pooled_win=float(g.wins.sum()/g.closes.sum()))
+              print("SUMMARY",json.dumps(d),flush=True)
+          assert len(rows)==216
+          print("COMPLETE",len(rows),flush=True)
+          
+          PY
+          python -m py_compile backtest.py
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xz-ema120-divergence-rsi-exits
+          path: |
+            annual.csv
+            backtest.py
