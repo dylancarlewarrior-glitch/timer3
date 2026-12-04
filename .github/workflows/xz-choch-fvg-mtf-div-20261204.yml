@@ -1,0 +1,315 @@
+name: CHOCH FVG 30m 5m RSI divergence agreement 2x
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-choch-fvg-mtf-div-20261204.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Test 30m and 5m confirmed RSI divergence agreement
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, itertools, json
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          months=pd.period_range("2020-12","2026-11",freq="M").astype(str).tolist()
+          def download(item):
+              kind,m=item
+              path=(f"klines/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}/5m/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}-5m-{m}.zip" if kind in ("k","b") else f"fundingRate/ETHUSDT/ETHUSDT-fundingRate-{m}.zip")
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=50) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z: df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      if kind in ("k","b"):
+                          a=df.iloc[:,[0,1,2,3,4,5,7]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                          return kind,m,a
+                      a=df.iloc[:,[0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                      return kind,m,a
+                  except Exception:
+                      if attempt==3: raise
+                      time.sleep(2**attempt)
+          
+          from urllib.error import HTTPError
+          def safe_download(item):
+              try:return download(item)
+              except HTTPError as e:
+                  if e.code!=404:raise
+                  kind,m=item
+                  print("MISSING_ARCHIVE",kind,m,flush=True)
+                  return kind,m,None
+          with ThreadPoolExecutor(max_workers=12) as pool:
+              rows=list(pool.map(safe_download,[("k",m) for m in months]+[("f",m) for m in months]))
+          km={m:a for kind,m,a in rows if kind=="k" and a is not None}
+          fm={m:a for kind,m,a in rows if kind=="f" and a is not None}
+          def ms(x):return int(pd.Timestamp(x,tz="UTC").timestamp()*1000)
+          # Use only full years with one prior warmup month of price data and complete funding.
+          # Run each year independently even when an earlier archive is absent.
+          def get_year(y):
+              last="2026-11" if y==2026 else f"{y}-12"
+              mm=pd.period_range("2024-12" if y==2026 else f"{y-1}-12",last,freq="M").astype(str).tolist()
+              required=[m for m in mm if m>=f"{y}-01"]
+              if any(m not in km for m in mm) or any(m not in fm for m in required):
+                  print("SKIP_YEAR",y,"missing_price",[m for m in mm if m not in km],"missing_funding",[m for m in required if m not in fm],flush=True)
+                  return None
+              k=np.concatenate([km[m] for m in mm]);f=np.concatenate([fm[m] for m in required])
+              ts=k[:,0].astype(np.int64);start=ms(mm[0]+"-01");end=ms("2026-12-01" if y==2026 else f"{y+1}-01-01")
+              assert np.array_equal(ts,np.arange(start,end,300000))
+              assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+              assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
+              fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
+              beg=np.searchsorted(ts,ms(f"{y}-01-01"))
+              assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000 and len(np.unique(fi))==len(fi)
+              assert np.all((fi>=beg)&(fi<len(ts))) and np.max(np.diff(fi))<=96 and fi[0]-beg<=96 and len(ts)-fi[-1]<=97
+              fund=np.zeros(len(ts));fund[fi]=f[:,1]
+              print("YEAR_DATA",y,len(ts),len(f),flush=True)
+              return ts,k,fund,beg
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def rsi(x):
+              a=np.full(len(x),np.nan); g=0.; l=0.
+              for i in range(1,15):
+                  d=x[i]-x[i-1]; g+=max(d,0)/14; l+=max(-d,0)/14
+              for i in range(14,len(x)):
+                  if i>14:
+                      d=x[i]-x[i-1]; g=(g*13+max(d,0))/14; l=(l*13+max(-d,0))/14
+                  a[i]=100*g/(g+l) if g+l>0 else 50
+              return a
+          
+          
+          
+          # Both models use causal two-left/two-right swing confirmation.
+          # CHOCH = close across last swing high following lower highs and lows (mirror shorts).
+          # FVG = first directional three-candle gap at CHOCH or within six subsequent bars.
+          # Retest = later candle touches gap and closes beyond proximal edge, with RSI<60 long/>40 short.
+          # B uses diagram's literal opposite regular divergence: higher high/lower RSI on bullish leg
+          # vs broken swing high; lower low/higher RSI on bearish leg vs broken swing low.
+          # Divergence extreme frozen BEFORE first FVG touch. Structural stop = last swing before CHOCH.
+          # Setup expires 24 bars after CHOCH. One entry per setup.
+          @njit
+          def signals(h,l,c,r):
+              N=len(c);sig=np.zeros(N,np.int8);levels=np.full(N,np.nan);div=np.zeros(N,np.int8)
+              ph=-1;ph0=-1;pl=-1;pl0=-1;d=0;born=-1;gapbar=-1
+              upper=0.;lower=0.;stop=0.;refp=0.;refr=0.;ext=0.;extr=0.;touched=False
+              ch=0;gaps=0;ret=0;rejected=0;expired=0;invalid=0
+              for j in range(4,N):
+                  # Determine swings only once their right-hand confirmation has completed.
+                  k=j-2
+                  if h[k]>h[k-1] and h[k]>h[k-2] and h[k]>=h[k+1] and h[k]>=h[k+2]:
+                      ph0=ph;ph=k
+                  if l[k]<l[k-1] and l[k]<l[k-2] and l[k]<=l[k+1] and l[k]<=l[k+2]:
+                      pl0=pl;pl=k
+                  if d!=0:
+                      if j-born>24:
+                          d=0;expired+=1
+                      elif (d==1 and l[j]<=stop) or (d==-1 and h[j]>=stop):
+                          d=0;invalid+=1
+                  # Last confirmed high/low and preceding same-type pivots establish prior trend.
+                  nd=0
+                  if ph0>=0 and pl0>=0 and np.isfinite(r[j]):
+                      if h[ph]<h[ph0] and l[pl]<l[pl0] and c[j-1]<=h[ph] and c[j]>h[ph]:nd=1
+                      elif h[ph]>h[ph0] and l[pl]>l[pl0] and c[j-1]>=l[pl] and c[j]<l[pl]:nd=-1
+                  if nd!=0:
+                      d=nd;born=j;gapbar=-1;touched=False;ch+=1
+                      if d==1:stop=l[pl];refp=h[ph];refr=r[ph];ext=h[j];extr=r[j]
+                      else:stop=h[ph];refp=-l[pl];refr=100-r[pl];ext=-l[j];extr=100-r[j]
+                  if d==0:continue
+                  if gapbar<0:
+                      if j-born>6:
+                          d=0;expired+=1;continue
+                      if d==1 and l[j]>h[j-2]:
+                          lower=h[j-2];upper=l[j];gapbar=j;gaps+=1
+                      elif d==-1 and h[j]<l[j-2]:
+                          lower=h[j];upper=l[j-2];gapbar=j;gaps+=1
+                  if gapbar>=0 and j>gapbar:
+                      # A close beyond distal edge invalidates the FVG.
+                      if (d==1 and c[j]<lower) or (d==-1 and c[j]>upper):
+                          d=0;invalid+=1;continue
+                      if (d==1 and l[j]<=upper) or (d==-1 and h[j]>=lower):touched=True
+                      reclaim=(d==1 and c[j]>=upper) or (d==-1 and c[j]<=lower)
+                      if touched and reclaim:
+                          q=r[j] if d==1 else 100-r[j]
+                          ret+=1
+                          if q<60 and np.isfinite(q):
+                              sig[j]=d;levels[j]=stop
+                              if ext>refp and extr<refr:div[j]=1
+                          else:rejected+=1
+                          d=0;continue
+                  if not touched:
+                      ex=h[j] if d==1 else -l[j]
+                      if ex>ext:
+                          ext=ex;extr=r[j] if d==1 else 100-r[j]
+              return sig,levels,div,ch,gaps,ret,rejected,expired,invalid
+          
+          @njit
+          def run(op,hi,lo,cl,fund,sig,levels,n,lev,cost,beg,end):
+              cash=1000.;peak=cash;dd=0.;side=0;qty=0.;ep=0.;before=0.;stop=0.;target=0.
+              opens=0;closes=0;wins=0;losses=0;gp=0.;gl=0.;liq=0;fees=0.;funding=0.;slip=0.
+              longs=0;shorts=0;stops=0;targets=0;skips=0;hold=0;entry_i=0;ambiguous=0
+              fee=.0005*cost;skid=.0002*cost
+              for i in range(beg,end):
+                  old=side
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i];cash+=fc;funding+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1;closes+=1;losses+=1;gl+=before;cash=0.;dd=1.;side=0;break
+                  if old==0 and i%n==0 and i>beg and cash>0:
+                      j=i//n-1;d=sig[j]
+                      if d!=0:
+                          px=op[i]*(1+d*skid);sp=levels[j];risk=d*(px-sp)
+                          # No chasing a gap beyond structural invalidation.
+                          if risk>0 and d*(op[i]-sp)>0:
+                              side=d;ep=px;stop=sp;target=ep+d*2*risk;before=cash;qty=cash*lev/ep
+                              ff=qty*ep*fee;cash-=ff;fees+=ff;slip+=qty*abs(ep-op[i]);opens+=1;entry_i=i
+                              if d==1:longs+=1
+                              else:shorts+=1
+                          else:skips+=1
+                  if side!=0:
+                      worst=lo[i] if side==1 else hi[i];best=hi[i] if side==1 else lo[i]
+                      # Opening gap is ordered before intrabar ranges. Stop wins ambiguous intrabar hits.
+                      stopgap=side*(op[i]-stop)<=0;targetgap=side*(op[i]-target)>=0
+                      hitstop=side*(worst-stop)<=0;hittarget=side*(best-target)>=0
+                      why=0;raw=0.
+                      if stopgap:why=1;raw=op[i]
+                      elif targetgap:why=2;raw=target
+                      elif hitstop:
+                          why=1;raw=stop
+                          if hittarget:ambiguous+=1
+                      elif hittarget:why=2;raw=target
+                      # With only 5m OHLC assume adverse excursion before intrabar target.
+                      check=raw if why==1 else (op[i] if targetgap else worst)
+                      if cash+side*qty*(check-ep)<=.005*qty*check:
+                          liq+=1;closes+=1;losses+=1;gl+=before;cash=0.;dd=1.;side=0;break
+                      if why!=0:
+                          px=raw*(1-side*skid);ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff;fees+=ff;slip+=qty*abs(px-raw);closes+=1;hold+=i-entry_i
+                          pnl=cash-before
+                          if pnl>0:wins+=1;gp+=pnl
+                          elif pnl<0:losses+=1;gl-=pnl
+                          if why==1:stops+=1
+                          else:targets+=1
+                          side=0
+                  eq=cash+side*qty*(cl[i]-ep) if side else cash
+                  peak=max(peak,eq);dd=max(dd,1-eq/peak)
+              equity=cash+side*qty*(cl[end-1]-ep) if side else cash
+              return equity,dd,opens,closes,wins,losses,gp,gl,liq,fees,funding,slip,longs,shorts,side!=0,stops,targets,skips,hold,ambiguous
+          
+          # Test symmetry and execution of 2R target, stop-first ambiguity, no same-bar second entry.
+          o=np.full(6,100.);h=o.copy();l=o.copy();c=o.copy();f=np.zeros(6);sg=np.array([0,1,0,0,0,0],np.int8);st=np.array([0.,99.,0.,0.,0.,0.])
+          h[2]=103.;l[2]=99.5
+          z=run(o,h,l,c,f,sg,st,1,2.,1.,0,6)
+          assert z[2]==1 and z[16]==1 and z[0]>1000
+          l[2]=98.
+          z=run(o,h,l,c,f,sg,st,1,2.,1.,0,6)
+          assert z[15]==1 and z[19]==1 and z[0]<1000
+          print("EXECUTION_TESTS_PASSED",flush=True)
+          keys=("equity","dd","opens","closes","wins","losses","gp","gl","liq","fees","funding","slippage","longs","shorts","open_end","stops","targets","skips","hold","ambiguous")
+          
+          # Swing divergences with 2 left + 2 right bars; no future information.
+          # reg: +1 regular bullish (LL with RSI HL), -1 regular bearish (HH with RSI LH)
+          # hid: +1 hidden bullish (HL with RSI LL), -1 hidden bearish (LH with RSI HH)
+          # Maximum gap between consecutive comparable pivots =48 bars, minimum=3.
+          # Only the latest event of either direction per type remains valid.
+          @njit
+          def divergences(h,l,r):
+              reg=np.zeros(len(r),np.int8);hid=reg.copy()
+              ph=-1;pl=-1
+              for j in range(4,len(r)):
+                  k=j-2
+                  if h[k]>h[k-1] and h[k]>h[k-2] and h[k]>=h[k+1] and h[k]>=h[k+2]:
+                      if ph>=0 and 3<=k-ph<=48 and np.isfinite(r[ph]) and np.isfinite(r[k]):
+                          if h[k]>h[ph] and r[k]<r[ph]:reg[j]=-1
+                          elif h[k]<h[ph] and r[k]>r[ph]:hid[j]=-1
+                      ph=k
+                  if l[k]<l[k-1] and l[k]<l[k-2] and l[k]<=l[k+1] and l[k]<=l[k+2]:
+                      if pl>=0 and 3<=k-pl<=48 and np.isfinite(r[pl]) and np.isfinite(r[k]):
+                          if l[k]<l[pl] and r[k]>r[pl]:reg[j]=1
+                          elif l[k]>l[pl] and r[k]<r[pl]:hid[j]=1
+                      pl=k
+              return reg,hid
+          @njit
+          def active(ev,window):
+              out=np.zeros(len(ev),np.int8);last=-100000;direction=0
+              for j in range(len(ev)):
+                  if ev[j]!=0:last=j;direction=ev[j]
+                  if j-last<window:out[j]=direction
+              return out
+          @njit
+          def filter_mtf(sig,small,large,invert,need_small):
+              out=np.zeros(len(sig),np.int8)
+              for i in range(len(sig)):
+                  j=(i+1)//6-1 # latest CLOSED 30m candle at end of 5m candle
+                  if j>=0 and sig[i]!=0:
+                      want=sig[i]*(-1 if invert else 1)
+                      if large[j]==want and (not need_small or small[i]==want):out[i]=sig[i]
+              return out
+          # synthetic check 30m bar unavailable during first five small bars
+          sig=np.ones(12,np.int8);large=np.array([1,-1],np.int8)
+          z=filter_mtf(sig,sig,large,False,True)
+          assert z.tolist()==[0,0,0,0,0,1,1,1,1,1,1,0]
+          assert np.array_equal(active(np.array([1,0,0,-1,0,0],np.int8),2),np.array([1,1,0,-1,-1,0]))
+          print("MTF_CAUSAL_TESTS_PASSED",flush=True)
+          anchors={"A":([187.57,18.35,114.36,253.06,196.69,97.62],[664,666,674,645,679,582]),"B":([766.81,907.57,946.75,997.24,986.84,976.32],[22,18,16,14,14,23])}
+          rows=[]
+          for y in range(2021,2027):
+              ts,k,fund,beg=get_year(y)
+              op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+              r5=rsi(cl);c30=cl[5::6];h30=hi.reshape(-1,6).max(axis=1);l30=lo.reshape(-1,6).min(axis=1);r30=rsi(c30)
+              sig,levels,div,*_=signals(hi,lo,cl,r5)
+              baseB=np.where(div==1,sig,0).astype(np.int8)
+              reg5,hid5=divergences(hi,lo,r5);reg30,hid30=divergences(h30,l30,r30)
+              cut=len(cl)//2
+              sr,sh=divergences(hi[:cut],lo[:cut],r5[:cut])
+              assert np.array_equal(sr,reg5[:cut]) and np.array_equal(sh,hid5[:cut])
+              sr,sh=divergences(-lo,-hi,100-r5)
+              assert np.array_equal(sr,-reg5) and np.array_equal(sh,-hid5)
+              cases=[("A",sig),("B",baseB)]
+              for w in (6,12):
+                  rg=active(reg30,w);hd=active(hid30,w);srg=active(reg5,12);shd=active(hid5,12)
+                  cases.extend([(f"B_LITERAL_{w}",filter_mtf(baseB,srg,rg,True,False)),
+                                (f"REG_{w}",filter_mtf(sig,srg,rg,False,True)),
+                                (f"HID_{w}",filter_mtf(sig,shd,hd,False,True)),
+                                (f"TOP_{w}",filter_mtf(sig,srg,rg,True,True))])
+              for case,ss in cases:
+                  for cost in (1.,2.):
+                      a=dict(zip(keys,run(op,hi,lo,cl,fund,ss,levels,1,2.,cost,beg,len(ts))))
+                      assert a["opens"]==a["closes"]+int(a["open_end"]) and a["closes"]==a["stops"]+a["targets"]+a["liq"]
+                      if case in anchors and cost==1:
+                          eq,n=anchors[case];assert abs(a["equity"]-eq[y-2021])<.02 and a["opens"]==n[y-2021],(case,y,a)
+                      a.update(year=y,case=case,cost=cost,lev=2.,signals=int(np.count_nonzero(ss[beg:len(cl)-1])))
+                      a["ret"]=a["equity"]/1000-1
+                      a["win"]=a["wins"]/a["closes"] if a["closes"] else None
+                      rows.append(a)
+              pd.DataFrame(rows).to_csv("annual.csv",index=False)
+          df=pd.DataFrame(rows)
+          for (case,cost),g in df.groupby(["case","cost"]):
+              d=dict(case=case,cost=cost,ret=g.ret.tolist(),equity=g.equity.tolist(),dd=g.dd.tolist(),opens=g.opens.tolist(),win=g.win.tolist(),liq=g.liq.tolist(),open_end=g.open_end.tolist(),signals=g.signals.tolist(),mean=float(g.ret.mean()),positive=int((g.ret>0).sum()),maxdd=float(g.dd.max()),total_opens=int(g.opens.sum()),pooled_win=float(g.wins.sum()/g.closes.sum()) if g.closes.sum() else None)
+              print("SUMMARY",json.dumps(d),flush=True)
+          assert len(rows)==120
+          print("COMPLETE",len(rows),flush=True)
+          
+          PY
+          python -m py_compile backtest.py
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xz-choch-fvg-mtf-div-2x
+          path: |
+            annual.csv
+            backtest.py
