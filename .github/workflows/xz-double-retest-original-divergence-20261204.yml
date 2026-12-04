@@ -1,0 +1,358 @@
+name: Original DoubleRetest 1.0 RSI regular and hidden divergence
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-double-retest-original-divergence-20261204.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Compare RSI divergence on two retest clusters without ADX
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, itertools, json
+          from concurrent.futures import ThreadPoolExecutor
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          months=pd.period_range("2020-12","2026-11",freq="M").astype(str).tolist()
+          def download(item):
+              kind,m=item
+              path=(f"klines/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}/5m/{'BTCUSDT' if kind=='b' else 'ETHUSDT'}-5m-{m}.zip" if kind in ("k","b") else f"fundingRate/ETHUSDT/ETHUSDT-fundingRate-{m}.zip")
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=50) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z: df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      if kind in ("k","b"):
+                          a=df.iloc[:,[0,1,2,3,4,5,7]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                          return kind,m,a
+                      a=df.iloc[:,[0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                      return kind,m,a
+                  except Exception:
+                      if attempt==3: raise
+                      time.sleep(2**attempt)
+          
+          from urllib.error import HTTPError
+          def safe_download(item):
+              try:return download(item)
+              except HTTPError as e:
+                  if e.code!=404:raise
+                  kind,m=item
+                  print("MISSING_ARCHIVE",kind,m,flush=True)
+                  return kind,m,None
+          with ThreadPoolExecutor(max_workers=12) as pool:
+              rows=list(pool.map(safe_download,[("k",m) for m in months]+[("f",m) for m in months]))
+          km={m:a for kind,m,a in rows if kind=="k" and a is not None}
+          fm={m:a for kind,m,a in rows if kind=="f" and a is not None}
+          def ms(x):return int(pd.Timestamp(x,tz="UTC").timestamp()*1000)
+          # Use only full years with one prior warmup month of price data and complete funding.
+          # Run each year independently even when an earlier archive is absent.
+          def get_year(y):
+              last="2026-11" if y==2026 else f"{y}-12"
+              mm=pd.period_range("2024-12" if y==2026 else f"{y-1}-12",last,freq="M").astype(str).tolist()
+              required=[m for m in mm if m>=f"{y}-01"]
+              if any(m not in km for m in mm) or any(m not in fm for m in required):
+                  print("SKIP_YEAR",y,"missing_price",[m for m in mm if m not in km],"missing_funding",[m for m in required if m not in fm],flush=True)
+                  return None
+              k=np.concatenate([km[m] for m in mm]);f=np.concatenate([fm[m] for m in required])
+              ts=k[:,0].astype(np.int64);start=ms(mm[0]+"-01");end=ms("2026-12-01" if y==2026 else f"{y+1}-01-01")
+              assert np.array_equal(ts,np.arange(start,end,300000))
+              assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+              assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
+              fi=np.rint((f[:,0]-start)/300000).astype(np.int64)
+              beg=np.searchsorted(ts,ms(f"{y}-01-01"))
+              assert np.max(np.abs(f[:,0]-(start+fi*300000)))<60000 and len(np.unique(fi))==len(fi)
+              assert np.all((fi>=beg)&(fi<len(ts))) and np.max(np.diff(fi))<=96 and fi[0]-beg<=96 and len(ts)-fi[-1]<=97
+              fund=np.zeros(len(ts));fund[fi]=f[:,1]
+              print("YEAR_DATA",y,len(ts),len(f),flush=True)
+              return ts,k,fund,beg
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def rsi(x):
+              a=np.full(len(x),np.nan); g=0.; l=0.
+              for i in range(1,15):
+                  d=x[i]-x[i-1]; g+=max(d,0)/14; l+=max(-d,0)/14
+              for i in range(14,len(x)):
+                  if i>14:
+                      d=x[i]-x[i-1]; g=(g*13+max(d,0))/14; l=(l*13+max(-d,0))/14
+                  a[i]=100*g/(g+l) if g+l>0 else 50
+              return a
+          
+          @njit
+          def pullback(h,l,c,f,slow,line):
+              # A touch episode only begins after a fully detached candle.
+              # Every continuous cluster of touching candles counts once.
+              # Count exactly the second episode; only its first close beyond EMA9 qualifies.
+              sig=np.zeros(len(c),np.int8)
+              side=0; phase=0; count=0
+              for j in range(1,len(c)):
+                  if not np.isfinite(slow[j]) or not np.isfinite(slow[j-1]): continue
+                  current=1 if f[j]>slow[j] else (-1 if f[j]<slow[j] else 0)
+                  if current==0:
+                      side=0; phase=0; count=0; continue
+                  if current!=side:
+                      # Require a real observed crossover (including departure from equality).
+                      crossed=(current==1 and f[j-1]<=slow[j-1]) or (current==-1 and f[j-1]>=slow[j-1])
+                      side=current; phase=0 if crossed else 3; count=0
+                      continue
+                  if phase==3: continue
+                  # Compare the completed candle with the EMA value known at its opening.
+                  target=f[j-1] if line==0 else slow[j-1]
+                  detached=l[j]>f[j-1] if side==1 else h[j]<f[j-1]
+                  touch=l[j]<=target if side==1 else h[j]>=target
+                  reclaim=c[j]>f[j] if side==1 else c[j]<f[j]
+                  if phase==0:
+                      if detached: phase=1
+                  elif phase==1:
+                      if touch:
+                          count+=1; phase=2
+                          if count==2 and reclaim:
+                              sig[j]=side; phase=3
+                  elif phase==2:
+                      if count==2 and reclaim:
+                          sig[j]=side; phase=3
+                      elif detached:
+                          phase=1
+              return sig
+          
+          # Synthetic tests: cross, detach, first touch cluster, detach, second touch.
+          f=np.array([9.,11.,11.,11.,11.,11.,11.,11.,11.,11.])
+          slow=np.full(10,10.)
+          c=np.array([9.,12.,13.,10.8,11.5,13.,10.8,11.5,13.,11.5])
+          h=c+0.2; l=c-0.2
+          z=pullback(h,l,c,f,slow,0)
+          assert np.flatnonzero(z).tolist()==[7] and z[7]==1,z
+          z2=pullback(-l,-h,-c,-f,-slow,0)
+          assert np.array_equal(z2,-z),z2
+          # No fully detached candle between two touches -> no second entry.
+          l2=l.copy(); l2[4]=10.8; l2[5]=10.8
+          assert not np.any(pullback(h[:8],l2[:8],c[:8],f[:8],slow[:8],0))
+          print("PULLBACK_STATE_TESTS_PASSED",flush=True)
+          
+          @njit
+          def engine(op,hi,lo,cl,fund,sig,r,n,rf,sl,tp,trail,lev,cost,beg,end):
+              cash=1000.; peak=cash; dd=0.; side=0; qty=0.; ep=0.; before=0.
+              opens=0; closes=0; wins=0; losses=0; gp=0.; gl=0.; liq=0
+              fees=0.; funding=0.; slip=0.; longs=0; shorts=0; armed=False
+              fee=.0005*cost; skid=.0002*cost
+              for i in range(beg,end):
+                  if side!=0:
+                      fc=-side*qty*op[i]*fund[i]; cash+=fc; funding+=fc
+                      if cash+side*qty*(op[i]-ep)<=.005*qty*op[i]:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  if i%n==0 and i>beg:
+                      j=i//n-1; old=side
+                      if side!=0:
+                          q=r[j] if side==1 else 100-r[j]
+                          close_now=q<=sl
+                          if trail==0: close_now=close_now or q>=tp
+                          else:
+                              if armed and q<=tp-10: close_now=True
+                              if q>=tp: armed=True
+                          if close_now:
+                              px=op[i]*(1-side*skid); ff=qty*px*fee
+                              cash+=side*qty*(px-ep)-ff; fees+=ff; slip+=qty*abs(px-op[i])
+                              pnl=cash-before; closes+=1
+                              if pnl>0: wins+=1; gp+=pnl
+                              elif pnl<0: losses+=1; gl-=pnl
+                              side=0
+                      if old==0 and side==0 and cash>0 and sig[j]!=0 and np.isfinite(r[j]):
+                          direction=sig[j]; q=r[j] if direction==1 else 100-r[j]
+                          prev=r[j-1] if direction==1 else 100-r[j-1]
+                          ok=rf==0 or (rf==1 and 50<=q<=65) or (rf==2 and 40<=q<=60 and q>prev) or (rf==3 and 45<=q<=65 and q>prev)
+                          # Do not open already at the chosen RSI exit threshold.
+                          if ok and sl<q<tp:
+                              side=direction; before=cash; ep=op[i]*(1+side*skid); qty=cash*lev/ep
+                              ff=qty*ep*fee; cash-=ff; fees+=ff; slip+=qty*abs(ep-op[i])
+                              opens+=1; armed=False
+                              if side==1: longs+=1
+                              else: shorts+=1
+                  if side!=0:
+                      worst=lo[i] if side==1 else hi[i]
+                      if cash+side*qty*(worst-ep)<=.005*qty*worst:
+                          liq+=1; closes+=1; losses+=1; gl+=before; cash=0.; dd=1.; side=0; break
+                  eq=cash+side*qty*(cl[i]-ep) if side!=0 else cash
+                  peak=max(peak,eq); dd=max(dd,1-eq/peak)
+              equity=cash+side*qty*(cl[end-1]-ep) if side!=0 else cash
+              return equity,dd,opens,closes,wins,losses,gp,gl,liq,fees,funding,slip,longs,shorts,side!=0
+          
+          def evaluate(n,sig,r,rf,sl,tp,trail,lev,cost,beg,end):
+              z=engine(op,hi,lo,cl,fund,sig,r,n,rf,sl,tp,trail,lev,cost,beg,end)
+              a=dict(zip(("equity","dd","opens","closes","wins","losses","gross_profit","gross_loss","liquidations","fees","funding","slippage","longs","shorts","open_end"),z))
+              a["return"]=a["equity"]/1000-1
+              a["cagr"]=(a["equity"]/1000)**(288*365.25/(end-beg))-1
+              a["pf"]=a["gross_profit"]/a["gross_loss"] if a["gross_loss"] else np.nan
+              a["payoff"]=(a["gross_profit"]/a["wins"])/(a["gross_loss"]/a["losses"]) if a["wins"] and a["losses"] else np.nan
+              a["win_rate"]=a["wins"]/a["closes"] if a["closes"] else np.nan
+              return a
+          
+          
+          @njit
+          def pullback15(h,l,c,f,slow):
+              # A touch episode only begins after a fully detached candle.
+              # Every continuous cluster of touching candles counts once.
+              # Count exactly the second episode; only its first close beyond EMA15 qualifies.
+              sig=np.zeros(len(c),np.int8)
+              side=0; phase=0; count=0
+              for j in range(1,len(c)):
+                  if not np.isfinite(slow[j]) or not np.isfinite(slow[j-1]): continue
+                  current=1 if f[j]>slow[j] else (-1 if f[j]<slow[j] else 0)
+                  if current==0:
+                      side=0; phase=0; count=0; continue
+                  if current!=side:
+                      # Require a real observed crossover (including departure from equality).
+                      crossed=(current==1 and f[j-1]<=slow[j-1]) or (current==-1 and f[j-1]>=slow[j-1])
+                      side=current; phase=0 if crossed else 3; count=0
+                      continue
+                  if phase==3: continue
+                  # Compare the completed candle with the EMA value known at its opening.
+                  target=slow[j-1]
+                  detached=l[j]>target if side==1 else h[j]<target
+                  touch=l[j]<=target if side==1 else h[j]>=target
+                  reclaim=c[j]>slow[j] if side==1 else c[j]<slow[j]
+                  if phase==0:
+                      if detached: phase=1
+                  elif phase==1:
+                      if touch:
+                          count+=1; phase=2
+                          if count==2 and reclaim:
+                              sig[j]=side; phase=3
+                  elif phase==2:
+                      if count==2 and reclaim:
+                          sig[j]=side; phase=3
+                      elif detached:
+                          phase=1
+              return sig
+          
+          
+          # Check that two EMA15 touches separated by a full detached candle count,
+          # while EMA9-only shallow pullbacks are ignored.
+          f=np.array([9.,11.,11.,11.,11.,11.,11.,11.,11.,11.])
+          slow=np.full(10,10.)
+          c=np.array([9.,12.,12.,9.9,10.5,10.6,9.9,10.5,12.,12.])
+          h=c+.2;l=c-.2
+          z=pullback15(h,l,c,f,slow)
+          assert np.flatnonzero(z).tolist()==[7] and z[7]==1,z
+          assert np.array_equal(pullback15(-l,-h,-c,-f,-slow),-z)
+          z2=pullback(h,l,c,f,slow,1)
+          assert not np.any(z2),z2
+          # Explicit touch-only mode requires detachment and reclaim of EMA9.
+          c=np.array([9.,12.,12.,9.9,12.,12.,9.9,12.,12.,12.]);h=c+.2;l=c-.2
+          z=pullback(h,l,c,f,slow,1)
+          assert np.flatnonzero(z).tolist()==[7] and z[7]==1,z
+          assert np.array_equal(pullback(-l,-h,-c,-f,-slow,1),-z)
+          print("EMA15_STATE_TESTS_PASSED",flush=True)
+          
+          # Compare wick extreme and RSI on its same completed candle across touch clusters.
+          # Direction-normalized extreme is low for long, negative high for short.
+          # Regular: lower extreme and higher directional RSI.
+          # Hidden: higher extreme and lower directional RSI.
+          # All original state transitions preserved exactly; no future pivot required.
+          @njit
+          def divpull(h,l,c,f,s,r,mode):
+              sig=np.zeros(len(c),np.int8);typ=np.zeros(len(c),np.int8)
+              side=0;phase=0;count=0;first_p=np.nan;first_r=np.nan;second_p=np.nan;second_r=np.nan
+              for j in range(1,len(c)):
+                  if not np.isfinite(s[j]) or not np.isfinite(s[j-1]):continue
+                  cur=1 if f[j]>s[j] else (-1 if f[j]<s[j] else 0)
+                  if cur==0:
+                      side=0;phase=0;count=0;continue
+                  if cur!=side:
+                      crossed=(cur==1 and f[j-1]<=s[j-1]) or (cur==-1 and f[j-1]>=s[j-1])
+                      side=cur;phase=0 if crossed else 3;count=0
+                      first_p=np.nan;first_r=np.nan;second_p=np.nan;second_r=np.nan
+                      continue
+                  if phase==3:continue
+                  target=f[j-1] if mode==0 else s[j-1]
+                  detachline=s[j-1] if mode==2 else f[j-1]
+                  reclaimline=s[j] if mode==2 else f[j]
+                  extreme=l[j] if side==1 else -h[j]
+                  q=r[j] if side==1 else 100-r[j]
+                  detached=l[j]>detachline if side==1 else h[j]<detachline
+                  touch=l[j]<=target if side==1 else h[j]>=target
+                  reclaim=side*(c[j]-reclaimline)>0
+                  if phase==0:
+                      if detached:phase=1
+                  elif phase==1:
+                      if touch:
+                          count+=1;phase=2
+                          if count==1:first_p=extreme;first_r=q
+                          elif count==2:second_p=extreme;second_r=q
+                          if count==2 and reclaim:phase=3;sig[j]=side
+                  elif phase==2:
+                      # Track all bars within episode; a fully detached candle ends the cluster.
+                      # Include the reclaim bar if it still touches the designated level.
+                      if not detached or touch:
+                          if count==1 and extreme<first_p:first_p=extreme;first_r=q
+                          elif count==2 and extreme<second_p:second_p=extreme;second_r=q
+                      if count==2 and reclaim:phase=3;sig[j]=side
+                      elif detached:phase=1
+                  if sig[j]!=0:
+                      if second_p<first_p and second_r>first_r:typ[j]=1
+                      elif second_p>first_p and second_r<first_r:typ[j]=2
+              return sig,typ
+          
+          # Synthetic test: lower second wick / higher RSI, then mirrored short.
+          f=np.array([9.,11.,11.,11.,11.,11.,11.,11.,11.,11.])
+          s=np.full(10,10.)
+          c=np.array([9.,12.,13.,10.8,11.5,13.,10.6,11.5,13.,11.5])
+          h=c+.2;l=c-.2;r=np.array([50.,55.,65.,40.,52.,65.,45.,53.,60.,55.])
+          z,t=divpull(h,l,c,f,s,r,0)
+          assert np.flatnonzero(z).tolist()==[7] and t[7]==1,(z,t)
+          zz,tt=divpull(-l,-h,-c,-f,-s,100-r,0)
+          assert np.array_equal(zz,-z) and np.array_equal(tt,t)
+          c[6]=10.9;h=c+.2;l=c-.2;r[6]=35
+          z,t=divpull(h,l,c,f,s,r,0)
+          assert t[7]==2,(z,t)
+          print("DIVERGENCE_CLUSTER_TESTS_PASSED",flush=True)
+          rows=[]
+          for y in range(2021,2027):
+              ts,k,fund,beg=get_year(y)
+              op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+              n=6;c=cl[5::6];h=hi.reshape(-1,6).max(axis=1);l=lo.reshape(-1,6).min(axis=1)
+              f=ema(c,9);s=ema(c,15);r=rsi(c)
+              for mode,line in enumerate(("A_EMA9","B_TOUCH15","C_ALL15")):
+                  base=pullback(h,l,c,f,s,mode) if mode<2 else pullback15(h,l,c,f,s)
+                  sig,typ=divpull(h,l,c,f,s,r,mode)
+                  assert np.array_equal(sig,base),(y,line)
+                  cut=len(c)//2
+                  z,t=divpull(h[:cut],l[:cut],c[:cut],f[:cut],s[:cut],r[:cut],mode)
+                  assert np.array_equal(z,sig[:cut]) and np.array_equal(t,typ[:cut])
+                  for filt in ("NONE","REGULAR","HIDDEN","EITHER"):
+                      chosen=sig if filt=="NONE" else np.where((typ==1) if filt=="REGULAR" else ((typ==2) if filt=="HIDDEN" else (typ!=0)),sig,0).astype(np.int8)
+                      for cost in (1.,2.):
+                          a=evaluate(n,chosen,r,2,35,70,1,1.,cost,beg,len(ts))
+                          assert a["opens"]==a["closes"]+int(a["open_end"])
+                          a.update(year=y,line=line,filter=filt,cost=cost,lev=1.,signals=int(np.count_nonzero(chosen[beg//6:len(c)-1])))
+                          rows.append(a)
+              pd.DataFrame(rows).to_csv("annual.csv",index=False)
+          df=pd.DataFrame(rows)
+          for (line,filt,cost),g in df.groupby(["line","filter","cost"]):
+              d=dict(line=line,filter=filt,cost=cost,ret=g["return"].tolist(),equity=g.equity.tolist(),dd=g.dd.tolist(),opens=g.opens.tolist(),win=g.win_rate.tolist(),liq=g.liquidations.tolist(),open_end=g.open_end.tolist(),mean=float(g["return"].mean()),positive=int((g["return"]>0).sum()),maxdd=float(g.dd.max()),total_opens=int(g.opens.sum()),pooled_win=float(g.wins.sum()/g.closes.sum()) if g.closes.sum() else None,signals=g.signals.tolist())
+              print("SUMMARY",json.dumps(d),flush=True)
+          assert len(rows)==144
+          print("COMPLETE",len(rows),flush=True)
+          
+          PY
+          python -m py_compile backtest.py
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xz-original-rsi-divergence
+          path: |
+            annual.csv
+            backtest.py
