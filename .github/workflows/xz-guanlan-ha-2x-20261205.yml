@@ -173,8 +173,8 @@ jobs:
           assert signals(h,l,c,e,r,ho,hc,1,False)[4]==0
           assert signals(h,l,c,e,r,ho,hc,3,False)[4]==1
           print("SIGNAL_TESTS_PASSED",flush=True)
-          # Deterministic partial target then break-even scenario. 1000U, 2x, entry 100, stop 98.
-          o=np.full(6,100.);h=o.copy();l=o.copy();c=o.copy();h[2]=104.;l[2]=101.;o[2]=101.;c[2]=103.;h[3]=103.;l[3]=99.
+          # Deterministic partial target and conservative same-minute break-even. Entry 101 plus slippage, stop 98.
+          o=np.full(6,100.);h=o.copy();l=o.copy();c=o.copy();h[2]=107.;l[2]=101.;o[2]=101.;c[2]=103.;h[3]=103.;l[3]=99.
           s=np.array([0,1,0,0,0,0],np.int8);e=np.full(6,98.25);a=np.ones(6);r=np.full(6,50.)
           z=engine(o,h,l,c,np.zeros(6),s,e,r,a,1,1,1.)
           assert z[2]==z[3]==z[4]==z[11]==1 and z[0]>1000,z
