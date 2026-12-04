@@ -1,0 +1,20 @@
+name: OpenBar V3 public base source snapshot
+on:
+  push:
+    branches: [openbar-v4-history]
+    paths: ['.github/workflows/openbar-v4-base-snapshot.yml']
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          git clone --depth 1 --branch v0.12.14 https://github.com/margbug01/OpenBar.git upstream
+          git -C upstream rev-parse HEAD
+          git -C upstream archive --format=zip HEAD > upstream-v0.12.14.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenBar-public-base-v0.12.14
+          path: upstream-v0.12.14.zip
+          retention-days: 7
