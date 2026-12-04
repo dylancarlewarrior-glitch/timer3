@@ -1,0 +1,54 @@
+name: OpenBar V4 history core Windows and archive validation
+on:
+  push:
+    branches: [openbar-v4-history]
+    paths:
+      - '.github/workflows/openbar-v4-history-ci.yml'
+      - 'openbar-v4/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout public base for matching market package only
+        run: |
+          git clone --depth 1 --branch v0.12.14 https://github.com/margbug01/OpenBar.git upstream
+          test "$(git -C upstream hash-object work/go.mod)" = 0a8652af2343736bf57b82e52cb18d028565b6ef
+          test "$(git -C upstream hash-object work/market/market.go)" = d83fe45a31e2f91d5e6cd659ddb8615e38be3d9d
+          test "$(git -C upstream hash-object work/market/interval.go)" = 4db97dc7c138c3ee8db4bce0013fcf67434d2283
+          test "$(git -C upstream hash-object work/market/perp.go)" = badf560dcd639282b56d4361329d4a54169f25ab
+          cp openbar-v4/overlay/work/market/history*.go upstream/work/market/
+          echo MATCHING_MARKET_BASE_VERIFIED
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: upstream/work/go.mod
+          cache: false
+      - name: Compile and run offline market regression tests on Windows
+        working-directory: upstream/work
+        run: |
+          go get modernc.org/sqlite@v1.34.5
+          gofmt -w market/history*.go
+          go vet ./market
+          go test -count=1 -v ./market 2>&1 | tee ../../windows-market-tests.txt
+      - name: Download actual January 2020 ETHUSDT and compare official periods
+        working-directory: upstream/work
+        env:
+          OPENBAR_HISTORY_LIVE: '1'
+        run: |
+          go test -count=1 -v -run '^TestHistoryActual2020$' ./market 2>&1 | tee ../../windows-archive-tests.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OpenBar-V4-core-evidence
+          path: |
+            windows-market-tests.txt
+            windows-archive-tests.txt
+            openbar-v4/
+          retention-days: 30
