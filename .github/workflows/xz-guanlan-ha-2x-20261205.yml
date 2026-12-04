@@ -1,0 +1,208 @@
+name: Guanlan HA 2x five timeframes
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-guanlan-ha-2x-20261205.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    strategy:
+      fail-fast: false
+      matrix:
+        year: [2020, 2021, 2022, 2023, 2024, 2025, 2026]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      YEAR: ${{ matrix.year }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Backtest real one-minute ETH data
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, json, os
+          from concurrent.futures import ThreadPoolExecutor
+          from urllib.error import HTTPError
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          YEAR=int(os.environ["YEAR"])
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          def ms(x):return int(pd.Timestamp(x,tz="UTC").timestamp()*1000)
+          last="2026-11" if YEAR==2026 else f"{YEAR}-12"
+          months=pd.period_range(f"{YEAR-1}-10",last,freq="M").astype(str).tolist()
+          required=[m for m in months if m>=f"{YEAR}-01"]
+          def download(item):
+              kind,m=item
+              path=f"klines/ETHUSDT/1m/ETHUSDT-1m-{m}.zip" if kind=="k" else f"fundingRate/ETHUSDT/ETHUSDT-fundingRate-{m}.zip"
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=90) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                          assert z.testzip() is None
+                          df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      return kind,m,df.iloc[:,[0,1,2,3,4] if kind=="k" else [0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                  except Exception:
+                      if attempt==3:raise
+                      time.sleep(2**attempt)
+          with ThreadPoolExecutor(max_workers=8) as pool:
+              rows=list(pool.map(download,[("k",m) for m in months]+[("f",m) for m in required]))
+          k=np.concatenate([a for kind,m,a in rows if kind=="k"])
+          f=np.concatenate([a for kind,m,a in rows if kind=="f"])
+          ts=k[:,0].astype(np.int64)
+          start=ms(months[0]+"-01");end=ms("2026-12-01" if YEAR==2026 else f"{YEAR+1}-01-01")
+          assert np.array_equal(ts,np.arange(start,end,60000)),(len(ts),start,end)
+          assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+          beg=np.searchsorted(ts,ms(f"{YEAR}-01-01"))
+          assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
+          fi=np.rint((f[:,0]-start)/60000).astype(np.int64)
+          assert np.all((fi>=beg)&(fi<len(ts))) and np.max(np.abs(f[:,0]-(start+fi*60000)))<60000 and len(np.unique(fi))==len(fi)
+          assert np.max(np.diff(fi))<=480 and fi[0]-beg<=480 and len(ts)-fi[-1]<=481
+          fund=np.zeros(len(ts));fund[fi]=f[:,1]
+          op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+          print("DATA",YEAR,len(ts),len(f),flush=True)
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def rsi(x):
+              a=np.full(len(x),np.nan); g=0.; l=0.
+              for i in range(1,15):
+                  d=x[i]-x[i-1]; g+=max(d,0)/14; l+=max(-d,0)/14
+              for i in range(14,len(x)):
+                  if i>14:
+                      d=x[i]-x[i-1]; g=(g*13+max(d,0))/14; l=(l*13+max(-d,0))/14
+                  a[i]=100*g/(g+l) if g+l>0 else 50
+              return a
+          
+          
+          @njit
+          def ha(o,h,l,c):
+              hc=(o+h+l+c)/4
+              ho=np.empty(len(o));ho[0]=(o[0]+c[0])/2
+              for i in range(1,len(o)):ho[i]=(ho[i-1]+hc[i-1])/2
+              return ho,hc
+          @njit
+          def atr(h,l,c):
+              tr=h-l
+              for i in range(1,len(c)):tr[i]=max(tr[i],abs(h[i]-c[i-1]),abs(l[i]-c[i-1]))
+              a=np.full(len(c),np.nan);a[13]=np.mean(tr[:14])
+              for i in range(14,len(c)):a[i]=(13*a[i-1]+tr[i])/14
+              return a
+          @njit
+          def signals(h,l,c,e,r,ho,hc,touch_n,sum_body):
+              sig=np.zeros(len(c),np.int8)
+              last_low=-100000;last_high=-100000
+              for j in range(3,len(c)):
+                  if not np.isfinite(e[j]) or not np.isfinite(r[j]):continue
+                  if r[j]<=30:last_low=j;last_high=-100000
+                  if r[j]>=70:last_high=j;last_low=-100000
+                  touch=False
+                  for t in range(j-touch_n,j):
+                      if l[t]<=e[t]<=h[t]:touch=True
+                  if not touch:continue
+                  body=abs(hc[j]-ho[j])
+                  b1=abs(hc[j-1]-ho[j-1]);b2=abs(hc[j-2]-ho[j-2]);b3=abs(hc[j-3]-ho[j-3])
+                  threshold=b1+b2+b3 if sum_body else max(b1,b2,b3)
+                  if body<=threshold:continue
+                  if hc[j]>ho[j] and c[j]>e[j] and j-last_low<=10 and r[j]<70:
+                      sig[j]=1;last_low=-100000
+                  elif hc[j]<ho[j] and c[j]<e[j] and j-last_high<=10 and r[j]>30:
+                      sig[j]=-1;last_high=-100000
+              return sig
+          @njit
+          def engine(op,hi,lo,cl,fund,sig,e,r,a,n,beg,cost):
+              cash=1000.;peak=cash;dd=0.;side=0;qty=0.;ep=0.;stop=0.;target=0.;before=0.
+              fee=.0005*cost;skid=.0002*cost
+              half=False;opens=0;closes=0;wins=0;losses=0;gp=0.;gl=0.;fees=0.;funding=0.;slip=0.;partials=0;longs=0;shorts=0;skips=0
+              for i in range(beg,len(op)):
+                  old=side
+                  if side:
+                      fc=-side*qty*op[i]*fund[i];cash+=fc;funding+=fc
+                  if i%n==0:
+                      j=i//n-1
+                      if side and half and ((side==1 and r[j]>=70) or (side==-1 and r[j]<=30)):
+                          px=op[i]*(1-side*skid);ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff;fees+=ff;slip+=qty*abs(px-op[i]);side=0
+                      if old==0 and sig[j]!=0 and cash>0:
+                          d=sig[j];p=op[i]*(1+d*skid);s=e[j]-d*.25*a[j]
+                          if d*(op[i]-s)>0 and d*(p-s)>0 and s>0:
+                              side=d;before=cash;ep=p;stop=s;target=ep+d*1.5*abs(ep-stop)
+                              qty=cash*2/ep;ff=qty*ep*fee;cash-=ff;fees+=ff;slip+=qty*abs(ep-op[i])
+                              half=False;opens+=1
+                              if d==1:longs+=1
+                              else:shorts+=1
+                          else:skips+=1
+                  if side:
+                      # Stops before targets if intraminute sequence is unknown; gap fills at worse open.
+                      hit_stop=lo[i]<=stop if side==1 else hi[i]>=stop
+                      if hit_stop:
+                          raw=min(op[i],stop) if side==1 else max(op[i],stop)
+                          px=raw*(1-side*skid);ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff;fees+=ff;slip+=qty*abs(px-raw);side=0
+                      elif not half and (hi[i]>=target if side==1 else lo[i]<=target):
+                          raw=target;px=raw*(1-side*skid);q=qty/2;ff=q*px*fee
+                          cash+=side*q*(px-ep)-ff;fees+=ff;slip+=q*abs(px-raw);qty-=q;half=True;partials+=1
+                          # Remaining leg break-even inclusive of entry and exit commission and exit slippage.
+                          stop=ep*(1+side*fee)/(1-side*fee)/(1-side*skid)
+                          # Ambiguous target then BE touch -> conservative same-minute stop.
+                          if (lo[i]<=stop if side==1 else hi[i]>=stop):
+                              px=stop*(1-side*skid);ff=qty*px*fee
+                              cash+=side*qty*(px-ep)-ff;fees+=ff;slip+=qty*abs(px-stop);side=0
+                  if side==0 and opens>closes:
+                      pnl=cash-before;closes+=1
+                      if pnl>0:wins+=1;gp+=pnl
+                      else:losses+=1;gl-=pnl
+                  eq=cash+side*qty*(cl[i]-ep) if side else cash
+                  peak=max(peak,eq);dd=max(dd,1-eq/peak)
+                  if cash<=0 and side==0:break
+              eq=cash+side*qty*(cl[-1]-ep) if side else cash
+              return eq,dd,opens,closes,wins,losses,gp,gl,fees,funding,slip,partials,longs,shorts,int(side!=0),skips
+          # Tests of trigger strictness, immediate touch, and long/short symmetry.
+          c=np.array([101.,101.,101.,101.,102.]);h=c+1;l=c-1;e=np.full(5,100.);r=np.array([50.,50.,50.,29.,40.]);ho=np.array([101.,101.,101.,101.,100.]);hc=np.array([101.,100.,100.,100.,102.])
+          assert signals(h,l,c,e,r,ho,hc,1,False)[4]==1
+          assert signals(h,l,c,e,r,ho,hc,1,True)[4]==0
+          assert signals(-l,-h,-c,-e,100-r,-ho,-hc,1,False)[4]==-1
+          l[3]=100.1
+          assert signals(h,l,c,e,r,ho,hc,1,False)[4]==0
+          assert signals(h,l,c,e,r,ho,hc,3,False)[4]==1
+          print("SIGNAL_TESTS_PASSED",flush=True)
+          # Deterministic partial target then break-even scenario. 1000U, 2x, entry 100, stop 98.
+          o=np.full(6,100.);h=o.copy();l=o.copy();c=o.copy();h[2]=104.;l[2]=101.;o[2]=101.;c[2]=103.;h[3]=103.;l[3]=99.
+          s=np.array([0,1,0,0,0,0],np.int8);e=np.full(6,98.25);a=np.ones(6);r=np.full(6,50.)
+          z=engine(o,h,l,c,np.zeros(6),s,e,r,a,1,1,1.)
+          assert z[2]==z[3]==z[4]==z[11]==1 and z[0]>1000,z
+          print("EXECUTION_TESTS_PASSED",flush=True)
+          out=[]
+          for n in (3,15,30,60,120):
+              o=op[::n];h=hi.reshape(-1,n).max(axis=1);l=lo.reshape(-1,n).min(axis=1);c=cl[n-1::n]
+              e=ema(c,200);r=rsi(c);a=atr(h,l,c);ho,hc=ha(o,h,l,c)
+              for touch_n,sum_body in ((1,False),(3,False),(1,True),(3,True)):
+                  sig=signals(h,l,c,e,r,ho,hc,touch_n,sum_body)
+                  for cost in (1.,2.):
+                      z=engine(op,hi,lo,cl,fund,sig,e,r,a,n,beg,cost)
+                      d=dict(zip(("equity","dd","opens","closes","wins","losses","gp","gl","fees","funding","slippage","partials","longs","shorts","open_end","skips"),z))
+                      assert d["opens"]==d["closes"]+d["open_end"],d
+                      d.update(year=YEAR,minutes=n,touch=touch_n,sum_body=sum_body,cost=cost,ret=d["equity"]/1000-1,win=d["wins"]/d["closes"] if d["closes"] else None,pf=d["gp"]/d["gl"] if d["gl"] else None)
+                      out.append(d)
+                      print("RESULT",json.dumps(d),flush=True)
+          pd.DataFrame(out).to_csv(f"annual-{YEAR}.csv",index=False)
+          assert len(out)==40
+          print("COMPLETE",YEAR,len(out),flush=True)
+          
+          PY
+          python -m py_compile backtest.py
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: guanlan-${{ matrix.year }}
+          path: |
+            annual-*.csv
+            backtest.py
