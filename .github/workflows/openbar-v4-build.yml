@@ -1,0 +1,83 @@
+name: OpenBar V4 Windows acceptance
+on:
+  push:
+    branches: [openbar-v4-history]
+    paths: ['.github/workflows/openbar-v4-build.yml','openbar-v4/v4-delta.patch.gz.b64']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore exact V3 source and apply V4
+        run: |
+          set -euxo pipefail
+          git clone --depth 1 --branch v0.12.14 https://github.com/margbug01/OpenBar.git source
+          base64 -d openbar-v4/base/v3-delta.patch.gz.b64 | gzip -d > v3.patch
+          echo '249d742f8165c14d378b20a94a63cb83fdf46967f5545e6dec514a041de87ec3  v3.patch' | sha256sum -c
+          git -C source apply --unidiff-zero "$PWD/v3.patch"
+          test "$(git -C source hash-object work/app.go)" = 414e011b4846462b69147040395fdbb38e7a013c
+          test "$(git -C source hash-object work/replay_interval.go)" = 2cdb10c527568a55d1b40bb3b4bf818b0850dbd2
+          base64 -d openbar-v4/v4-delta.patch.gz.b64 | gzip -d > v4.patch
+          echo '1f3d9e013ec1bd41aadea82d201280b2cccfe8efda5bce99d76d096a6edab770  v4.patch' | sha256sum -c
+          git -C source apply --unidiff-zero "$PWD/v4.patch"
+          echo EXACT_V3_AND_V4_PATCH_OK
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: source/work/go.mod
+          cache: false
+      - name: Dependencies and vet
+        working-directory: source/work
+        run: |
+          set -eo pipefail
+          go get modernc.org/sqlite@v1.34.5
+          go mod tidy
+          go vet ./... 2>&1 | tee ../../vet.log
+      - name: Full Windows regression including UI
+        working-directory: source/work
+        run: |
+          set -eo pipefail
+          go test -count=1 -v ./... 2>&1 | tee ../../regression.log
+      - name: Real 2020 archive and official timeframe comparison
+        working-directory: source/work
+        run: |
+          set -eo pipefail
+          OPENBAR_HISTORY_LIVE=1 go test -count=1 -v -run '^TestHistoryActual2020$' ./market 2>&1 | tee ../../archive.log
+      - name: Compile isolated Windows candidate after automated gates
+        working-directory: source/work
+        run: |
+          set -eo pipefail
+          mkdir -p ../../candidate
+          go build -trimpath -ldflags="-H windowsgui -s -w" -o ../../candidate/OpenBarV4-preview.exe .
+          cd ..
+          go run tools/licenses.go
+          cp LICENSE ../candidate/
+          cp -r licenses ../candidate/
+          sha256sum ../candidate/OpenBarV4-preview.exe
+      - name: Package source and evidence
+        if: always()
+        run: |
+          if [ -d source/work ]; then
+            tar --exclude=source/.git -czf OpenBarV4-source-candidate.tar.gz source
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OpenBarV4-source-and-test-evidence
+          path: |
+            OpenBarV4-source-candidate.tar.gz
+            "*.log"
+            v3.patch
+            v4.patch
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: OpenBarV4-Windows-preview
+          path: candidate/
