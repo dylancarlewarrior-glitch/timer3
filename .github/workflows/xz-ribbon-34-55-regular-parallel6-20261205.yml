@@ -1,0 +1,244 @@
+name: Ribbon regular candles six parallel 1x 2x 5x
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-ribbon-34-55-regular-parallel6-20261205.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    strategy:
+      fail-fast: false
+      matrix:
+        year: [2021, 2022, 2023, 2024, 2025, 2026]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      YEAR: ${{ matrix.year }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Backtest real one-minute ETH data
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, json, os
+          from concurrent.futures import ThreadPoolExecutor
+          from urllib.error import HTTPError
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          YEAR=int(os.environ["YEAR"])
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          def ms(x):return int(pd.Timestamp(x,tz="UTC").timestamp()*1000)
+          last="2026-11" if YEAR==2026 else f"{YEAR}-12"
+          months=pd.period_range(f"{YEAR-1}-10",last,freq="M").astype(str).tolist()
+          required=[m for m in months if m>=f"{YEAR}-01"]
+          def download(item):
+              kind,m=item
+              path=f"klines/ETHUSDT/1m/ETHUSDT-1m-{m}.zip" if kind=="k" else f"fundingRate/ETHUSDT/ETHUSDT-fundingRate-{m}.zip"
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=90) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                          assert z.testzip() is None
+                          df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      return kind,m,df.iloc[:,[0,1,2,3,4] if kind=="k" else [0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                  except Exception:
+                      if attempt==3:raise
+                      time.sleep(2**attempt)
+          with ThreadPoolExecutor(max_workers=8) as pool:
+              rows=list(pool.map(download,[("k",m) for m in months]+[("f",m) for m in required]))
+          k=np.concatenate([a for kind,m,a in rows if kind=="k"])
+          f=np.concatenate([a for kind,m,a in rows if kind=="f"])
+          ts=k[:,0].astype(np.int64)
+          start=ms(months[0]+"-01");end=ms("2026-12-01" if YEAR==2026 else f"{YEAR+1}-01-01")
+          assert np.array_equal(ts,np.arange(start,end,60000)),(len(ts),start,end)
+          assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+          beg=np.searchsorted(ts,ms(f"{YEAR}-01-01"))
+          assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
+          fi=np.rint((f[:,0]-start)/60000).astype(np.int64)
+          assert np.all((fi>=beg)&(fi<len(ts))) and np.max(np.abs(f[:,0]-(start+fi*60000)))<60000 and len(np.unique(fi))==len(fi)
+          assert np.max(np.diff(fi))<=480 and fi[0]-beg<=480 and len(ts)-fi[-1]<=481
+          fund=np.zeros(len(ts));fund[fi]=f[:,1]
+          op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+          print("DATA",YEAR,len(ts),len(f),flush=True)
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan); a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)): a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def sma(x,n):
+              a=np.full(len(x),np.nan);s=0.
+              for i in range(len(x)):
+                  s+=x[i]
+                  if i>=n:s-=x[i-n]
+                  if i>=n-1:a[i]=s/n
+              return a
+          @njit
+          def atr(h,l,c):
+              tr=h-l
+              for i in range(1,len(c)):tr[i]=max(tr[i],abs(h[i]-c[i-1]),abs(l[i]-c[i-1]))
+              a=np.full(len(c),np.nan);a[13]=np.mean(tr[:14])
+              for i in range(14,len(c)):a[i]=(13*a[i-1]+tr[i])/14
+              return a
+          @njit
+          def pivots(h,l):
+              # At bar j close, the candidate at j-2 is confirmed using only known bars.
+              ph=np.full(len(h),np.nan);pl=ph.copy()
+              for j in range(4,len(h)):
+                  p=j-2
+                  if h[p]>h[p-2] and h[p]>h[p-1] and h[p]>h[p+1] and h[p]>h[p+2]:ph[j]=h[p]
+                  if l[p]<l[p-2] and l[p]<l[p-1] and l[p]<l[p+1] and l[p]<l[p+2]:pl[j]=l[p]
+              return ph,pl
+          @njit
+          def parallel_dir(slopes, tolerance):
+              lower=np.min(slopes);upper=np.max(slopes)
+              if not np.isfinite(lower) or not np.isfinite(upper) or upper-lower>tolerance:return 0
+              if lower>0:return 1
+              if upper<0:return -1
+              return 0
+          @njit
+          def signals(o,h,l,c,parallel):
+              e3=ema(c,3);e5=ema(c,5)
+              eh=ema(h,34);ec=ema(c,34);el=ema(l,34);s55=sma(c,55)
+              a=atr(h,l,c); sig=np.zeros(len(c),np.int8); ready=np.zeros(len(c),np.int8)
+              mas=np.vstack((e3,e5,eh,ec,el,s55))
+              for j in range(57,len(c)):
+                  if a[j]<=0 or not np.isfinite(a[j]):continue
+                  slopes=(mas[:,j]-mas[:,j-3])/(3*a[j])
+                  ready[j]=parallel_dir(slopes,parallel)
+                  # All six must already be aligned at the previous completed candle,
+                  # and remain parallel in the signal candle. No future bar is used.
+                  d=ready[j]
+                  if j<58 or d==0 or ready[j-1]!=d:continue
+                  b=abs(c[j]-o[j])
+                  if b<=max(abs(c[j-1]-o[j-1]),abs(c[j-2]-o[j-2]),abs(c[j-3]-o[j-3])):continue
+                  if d==1 and el[j]>s55[j] and c[j]>o[j] and c[j]>e3[j] and e3[j]>e5[j] and c[j]>eh[j]:
+                      sig[j]=1
+                  elif d==-1 and eh[j]<s55[j] and c[j]<o[j] and c[j]<e3[j] and e3[j]<e5[j] and c[j]<el[j]:
+                      sig[j]=-1
+              return sig,ready
+          @njit
+          def find_prior(ph,pl,j,d,threshold):
+              best=np.nan
+              for k in range(j+1):
+                  p=ph[k] if d==1 else pl[k]
+                  if np.isfinite(p) and d*(p-threshold)>0:
+                      if not np.isfinite(best) or d*(p-best)<0:best=p
+              return best
+          @njit
+          def engine(op,hi,lo,cl,fund,sig,ph,pl,n,beg,lev):
+              cash=1000.;peak=cash;dd=0.;side=0;qty=0.;ep=0.;stop=0.;tp=0.;runner=np.nan;before=0.;half=False;partialbar=-1
+              fee=.0005;skid=.0002;mm=.005
+              opens=0;closes=0;wins=0;gp=0.;gl=0.;fees=0.;funding=0.;partials=0;longs=0;shorts=0;skips=0;liq=0;runner_hits=0;new_targets=0;be_hits=0
+              last_h=np.nan;last_l=np.nan
+              # Preload only pivots confirmed before the annual start.
+              for j in range(beg//n):
+                  if np.isfinite(ph[j]):last_h=ph[j]
+                  if np.isfinite(pl[j]):last_l=pl[j]
+              for i in range(beg,len(op)):
+                  old=side
+                  if side:
+                      fc=-side*qty*op[i]*fund[i];cash+=fc;funding+=fc
+                  if i%n==0:
+                      j=i//n-1
+                      if np.isfinite(ph[j]):last_h=ph[j]
+                      if np.isfinite(pl[j]):last_l=pl[j]
+                      if side and half and not np.isfinite(runner) and j-2>partialbar:
+                          p=ph[j] if side==1 else pl[j]
+                          if np.isfinite(p) and side*(p-tp)>0:
+                              runner=p;new_targets+=1
+                      if old==0 and sig[j]!=0 and cash>0:
+                          d=sig[j];p=op[i]*(1+d*skid)
+                          s=last_l if d==1 else last_h
+                          if np.isfinite(s) and s>0 and d*(op[i]-s)>0 and d*(p-s)>0:
+                              side=d;before=cash;ep=p;stop=s;tp=p+d*1.5*abs(p-s)
+                              qty=cash*lev/p;ff=qty*p*fee;cash-=ff;fees+=ff
+                              runner=find_prior(ph,pl,j,d,tp)
+                              half=False;partialbar=-1;opens+=1
+                              if d==1:longs+=1
+                              else:shorts+=1
+                          else:skips+=1
+                  if side:
+                      # Approximate liquidation using trade price and fixed maintenance margin.
+                      # Actual exchange mark price, tiers and liquidation fees are not modeled.
+                      lp=(ep-side*cash/qty)/(1-side*mm)
+                      effective=stop
+                      liquidation_first=lp>0 and side*(lp-stop)>0
+                      if liquidation_first:effective=lp
+                      hit=lo[i]<=effective if side==1 else hi[i]>=effective
+                      if hit:
+                          raw=min(op[i],effective) if side==1 else max(op[i],effective)
+                          px=raw*(1-side*skid);ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff;fees+=ff
+                          if liquidation_first:liq+=1;cash=max(0.,cash)
+                          elif half:be_hits+=1
+                          side=0
+                      elif not half and (hi[i]>=tp if side==1 else lo[i]<=tp):
+                          px=tp*(1-side*skid);q=qty/2;ff=q*px*fee
+                          cash+=side*q*(px-ep)-ff;fees+=ff;qty-=q;half=True;partials+=1;partialbar=i//n
+                          stop=ep*(1+side*fee)/(1-side*fee)/(1-side*skid)
+                          # If both BE and a runner target are touched, use the conservative BE-first ordering.
+                          if lo[i]<=stop if side==1 else hi[i]>=stop:
+                              px=stop*(1-side*skid);ff=qty*px*fee
+                              cash+=side*qty*(px-ep)-ff;fees+=ff;side=0;be_hits+=1
+                      if side and half and np.isfinite(runner) and (hi[i]>=runner if side==1 else lo[i]<=runner):
+                          px=runner*(1-side*skid);ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff;fees+=ff;side=0;runner_hits+=1
+                  if side and i==len(op)-1:
+                      px=cl[i]*(1-side*skid);ff=qty*px*fee
+                      cash+=side*qty*(px-ep)-ff;fees+=ff;side=0
+                  if side==0 and opens>closes:
+                      pnl=cash-before;closes+=1
+                      if pnl>0:wins+=1;gp+=pnl
+                      else:gl-=pnl
+                  eq=cash+side*qty*(cl[i]-ep) if side else cash
+                  peak=max(peak,eq);dd=max(dd,1-eq/peak)
+                  if cash<=0 and side==0:break
+              return cash,dd,opens,closes,wins,gp,gl,fees,funding,partials,longs,shorts,skips,liq,runner_hits,new_targets,be_hits
+          # Deterministic pivot confirmation and target selection.
+          h=np.array([1.,2.,5.,3.,2.,4.,2.]);l=-h
+          ph,pl=pivots(h,l)
+          assert np.isnan(ph[3]) and ph[4]==5 and pl[4]==-5
+          assert find_prior(ph,pl,4,1,4)==5 and find_prior(ph,pl,4,-1,-4)==-5
+          assert np.isnan(find_prior(ph,pl,3,1,4))
+          assert np.isnan(find_prior(ph,pl,4,1,5))
+          print("PIVOT_TESTS_PASSED",flush=True)
+          assert parallel_dir(np.array([.10,.11,.12,.13,.14,.15]),.15)==1
+          assert parallel_dir(np.array([-.10,-.11,-.12,-.13,-.14,-.15]),.15)==-1
+          assert parallel_dir(np.array([-.01,.11,.12,.13,.14,.15]),.15)==0
+          assert parallel_dir(np.array([.31,.11,.12,.13,.14,.15]),.15)==0
+          print("SIX_PARALLEL_TESTS_PASSED",flush=True)
+          out=[]
+          for n in (15,30,60,120):
+              o=op[::n];h=hi.reshape(-1,n).max(axis=1);l=lo.reshape(-1,n).min(axis=1);c=cl[n-1::n]
+              ph,pl=pivots(h,l)
+              sig,ready=signals(o,h,l,c,.15)
+              active=beg//n-1
+              ix=np.flatnonzero(sig)
+              assert np.all(ready[ix]==sig[ix]) and np.all(ready[ix-1]==sig[ix])
+              print("PARALLEL_BARS",n,int((ready[active:]>0).sum()),int((ready[active:]<0).sum()),flush=True)
+              print("SIGNALS",n,int((sig[beg//n-1:]>0).sum()),int((sig[beg//n-1:]<0).sum()),flush=True)
+              for lev in (1,2,5):
+                  z=engine(op,hi,lo,cl,fund,sig,ph,pl,n,beg,lev)
+                  d=dict(zip(("equity","dd","opens","closes","wins","gp","gl","fees","funding","partials","longs","shorts","skips","liquidations_approx","runner_hits","new_targets","be_hits"),z))
+                  assert d["opens"]==d["closes"] and d["partials"]<=d["opens"],d
+                  d.update(year=YEAR,minutes=n,lev=lev,ret=d["equity"]/1000-1,win=d["wins"]/d["closes"] if d["closes"] else None,pf=d["gp"]/d["gl"] if d["gl"] else None)
+                  out.append(d);print("RESULT",json.dumps(d),flush=True)
+          pd.DataFrame(out).to_csv(f"annual-{YEAR}.csv",index=False)
+          assert len(out)==12
+          print("COMPLETE",YEAR,len(out),flush=True)
+          PY
+          python -m py_compile backtest.py
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ribbon-regular-parallel6-${{ matrix.year }}
+          path: |
+            annual-*.csv
+            backtest.py
