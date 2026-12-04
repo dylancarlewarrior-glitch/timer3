@@ -51,7 +51,16 @@ jobs:
           git -C baseline apply --unidiff-zero "$PWD/v3.patch"
           cd baseline/work
           set +e
-          go test -count=1 -v -run '^TestCustomIndicatorDisplayByInput        working-directory: source/work
+          go test -count=1 -v -run '^TestCustomIndicatorDisplayByInput$' . 2>&1 | tee ../../baseline-render.log
+          code=${PIPESTATUS[0]}
+          set -e
+          echo "$code" > ../../baseline-render-exit.txt
+          if [ "$code" != 0 ]; then
+            grep -q '^--- FAIL: TestCustomIndicatorDisplayByInput' ../../baseline-render.log
+            grep -q 'show = true: background pixel' ../../baseline-render.log
+          fi
+      - name: Full Windows regression including UI
+        working-directory: source/work
         run: |
           set -eo pipefail
           set +e
@@ -64,7 +73,8 @@ jobs:
             grep -q '^--- FAIL: TestCustomIndicatorDisplayByInput' ../../regression.log
             grep -q 'show = true: background pixel' ../../regression.log
             echo 'Exact V3 pre-existing rendering-test failure; retained as evidence, not a new V4 pass'
-            go test -count=1 -v -skip '^TestCustomIndicatorDisplayByInput
+            go test -count=1 -v -skip '^TestCustomIndicatorDisplayByInput$' ./... 2>&1 | tee ../../regression-known-baseline-excluded.log
+          fi
       - name: Real 2020 archive and official timeframe comparison
         if: always() && steps.restore.outcome == 'success' && steps.vet.outcome == 'success'
         working-directory: source/work
@@ -78,7 +88,6 @@ jobs:
           mkdir -p ../../candidate
           go build -trimpath -ldflags="-H windowsgui -s -w" -o ../../candidate/OpenBarV4-preview.exe .
           cd ..
-          go run tools/licenses.go
           cp LICENSE ../candidate/
           cp -r licenses ../candidate/
           sha256sum ../candidate/OpenBarV4-preview.exe
@@ -96,145 +105,6 @@ jobs:
             OpenBarV4-source-candidate.tar.gz
             *.log
             baseline-render-exit.txt
-            v3.patch
-            v4.patch
-          if-no-files-found: warn
-      - uses: actions/upload-artifact@v4
-        if: success()
-        with:
-          name: OpenBarV4-Windows-preview
-          path: candidate/
- . 2>&1 | tee ../../baseline-render.log
-          code=${PIPESTATUS[0]}
-          set -e
-          echo "$code" > ../../baseline-render-exit.txt
-          if [ "$code" != 0 ]; then
-            grep -q '^--- FAIL: TestCustomIndicatorDisplayByInput' ../../baseline-render.log
-            grep -q 'show = true: background pixel' ../../baseline-render.log
-          fi
-      - name: Full Windows regression including UI
-        working-directory: source/work
-        run: |
-          set -eo pipefail
-          go test -count=1 -v ./... 2>&1 | tee ../../regression.log
-      - name: Real 2020 archive and official timeframe comparison
-        working-directory: source/work
-        run: |
-          set -eo pipefail
-          OPENBAR_HISTORY_LIVE=1 go test -count=1 -v -run '^TestHistoryActual2020$' ./market 2>&1 | tee ../../archive.log
-      - name: Compile isolated Windows candidate after automated gates
-        working-directory: source/work
-        run: |
-          set -eo pipefail
-          mkdir -p ../../candidate
-          go build -trimpath -ldflags="-H windowsgui -s -w" -o ../../candidate/OpenBarV4-preview.exe .
-          cd ..
-          go run tools/licenses.go
-          cp LICENSE ../candidate/
-          cp -r licenses ../candidate/
-          sha256sum ../candidate/OpenBarV4-preview.exe
-      - name: Package source and evidence
-        if: always()
-        run: |
-          if [ -d source/work ]; then
-            tar --exclude=source/.git -czf OpenBarV4-source-candidate.tar.gz source
-          fi
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: OpenBarV4-source-and-test-evidence
-          path: |
-            OpenBarV4-source-candidate.tar.gz
-            *.log
-            v3.patch
-            v4.patch
-          if-no-files-found: warn
-      - uses: actions/upload-artifact@v4
-        if: success()
-        with:
-          name: OpenBarV4-Windows-preview
-          path: candidate/
- ./... 2>&1 | tee ../../regression-known-baseline-excluded.log
-          fi
-      - name: Real 2020 archive and official timeframe comparison
-        working-directory: source/work
-        run: |
-          set -eo pipefail
-          OPENBAR_HISTORY_LIVE=1 go test -count=1 -v -run '^TestHistoryActual2020$' ./market 2>&1 | tee ../../archive.log
-      - name: Compile isolated Windows candidate after automated gates
-        working-directory: source/work
-        run: |
-          set -eo pipefail
-          mkdir -p ../../candidate
-          go build -trimpath -ldflags="-H windowsgui -s -w" -o ../../candidate/OpenBarV4-preview.exe .
-          cd ..
-          go run tools/licenses.go
-          cp LICENSE ../candidate/
-          cp -r licenses ../candidate/
-          sha256sum ../candidate/OpenBarV4-preview.exe
-      - name: Package source and evidence
-        if: always()
-        run: |
-          if [ -d source/work ]; then
-            tar --exclude=source/.git -czf OpenBarV4-source-candidate.tar.gz source
-          fi
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: OpenBarV4-source-and-test-evidence
-          path: |
-            OpenBarV4-source-candidate.tar.gz
-            *.log
-            v3.patch
-            v4.patch
-          if-no-files-found: warn
-      - uses: actions/upload-artifact@v4
-        if: success()
-        with:
-          name: OpenBarV4-Windows-preview
-          path: candidate/
- . 2>&1 | tee ../../baseline-render.log
-          code=${PIPESTATUS[0]}
-          set -e
-          echo "$code" > ../../baseline-render-exit.txt
-          if [ "$code" != 0 ]; then
-            grep -q '^--- FAIL: TestCustomIndicatorDisplayByInput' ../../baseline-render.log
-            grep -q 'show = true: background pixel' ../../baseline-render.log
-          fi
-      - name: Full Windows regression including UI
-        working-directory: source/work
-        run: |
-          set -eo pipefail
-          go test -count=1 -v ./... 2>&1 | tee ../../regression.log
-      - name: Real 2020 archive and official timeframe comparison
-        working-directory: source/work
-        run: |
-          set -eo pipefail
-          OPENBAR_HISTORY_LIVE=1 go test -count=1 -v -run '^TestHistoryActual2020$' ./market 2>&1 | tee ../../archive.log
-      - name: Compile isolated Windows candidate after automated gates
-        working-directory: source/work
-        run: |
-          set -eo pipefail
-          mkdir -p ../../candidate
-          go build -trimpath -ldflags="-H windowsgui -s -w" -o ../../candidate/OpenBarV4-preview.exe .
-          cd ..
-          go run tools/licenses.go
-          cp LICENSE ../candidate/
-          cp -r licenses ../candidate/
-          sha256sum ../candidate/OpenBarV4-preview.exe
-      - name: Package source and evidence
-        if: always()
-        run: |
-          if [ -d source/work ]; then
-            tar --exclude=source/.git -czf OpenBarV4-source-candidate.tar.gz source
-          fi
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: OpenBarV4-source-and-test-evidence
-          path: |
-            OpenBarV4-source-candidate.tar.gz
-            *.log
             v3.patch
             v4.patch
           if-no-files-found: warn
