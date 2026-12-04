@@ -233,13 +233,13 @@ jobs:
                   k=j-2
                   if h[k]>h[k-1] and h[k]>h[k-2] and h[k]>=h[k+1] and h[k]>=h[k+2]:
                       if ph>=0 and 3<=k-ph<=48 and np.isfinite(r[ph]) and np.isfinite(r[k]):
-                          if h[k]>h[ph] and r[k]<r[ph]:reg[j]=-1
-                          elif h[k]<h[ph] and r[k]>r[ph]:hid[j]=-1
+                          if h[k]>h[ph] and r[k]<r[ph]-1e-10:reg[j]=-1
+                          elif h[k]<h[ph] and r[k]>r[ph]+1e-10:hid[j]=-1
                       ph=k
                   if l[k]<l[k-1] and l[k]<l[k-2] and l[k]<=l[k+1] and l[k]<=l[k+2]:
                       if pl>=0 and 3<=k-pl<=48 and np.isfinite(r[pl]) and np.isfinite(r[k]):
-                          if l[k]<l[pl] and r[k]>r[pl]:reg[j]=1
-                          elif l[k]>l[pl] and r[k]<r[pl]:hid[j]=1
+                          if l[k]<l[pl] and r[k]>r[pl]+1e-10:reg[j]=0 if reg[j]==-1 else 1
+                          elif l[k]>l[pl] and r[k]<r[pl]-1e-10:hid[j]=0 if hid[j]==-1 else 1
                       pl=k
               return reg,hid
           @njit
