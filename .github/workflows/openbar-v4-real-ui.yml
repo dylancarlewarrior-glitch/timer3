@@ -1,0 +1,50 @@
+name: OpenBar V4 real history UI verification
+on:
+  push:
+    branches: [openbar-v4-history]
+    paths: ['.github/workflows/openbar-v4-real-ui.yml','openbar-v4/acceptance/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  real-ui:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify source
+        run: |
+          set -eo pipefail
+          git clone -c core.autocrlf=false --depth 1 --branch v0.12.14 https://github.com/margbug01/OpenBar.git source
+          tr -d '\r\n' < openbar-v4/base/v3-delta.patch.gz.b64 | base64 -d | gzip -d > v3.patch
+          echo '249d742f8165c14d378b20a94a63cb83fdf46967f5545e6dec514a041de87ec3  v3.patch' | sha256sum -c
+          git -C source apply --unidiff-zero "$PWD/v3.patch"
+          tr -d '\r\n' < openbar-v4/v4-delta.patch.gz.b64 | base64 -d | gzip -d > v4.patch
+          echo '1f3d9e013ec1bd41aadea82d201280b2cccfe8efda5bce99d76d096a6edab770  v4.patch' | sha256sum -c
+          git -C source apply --unidiff-zero "$PWD/v4.patch"
+          cp openbar-v4/acceptance/history_live_ui_test.go source/work/
+          mkdir -p evidence
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: source/work/go.mod
+          cache: false
+      - name: Real archive and official period comparison
+        working-directory: source/work
+        run: |
+          set -eo pipefail
+          go get modernc.org/sqlite@v1.34.5
+          go mod tidy
+          OPENBAR_HISTORY_LIVE=1 go test -count=1 -v -run '^TestHistoryActual2020$' ./market 2>&1 | tee ../../evidence/real-market.log
+      - name: Render actual 2020 candles and verify replay plus offline Pine strategy
+        working-directory: source/work
+        run: |
+          set -eo pipefail
+          OPENBAR_HISTORY_LIVE=1 CANDLE_SHOTS="$(cd ../../evidence && pwd -W)" go test -count=1 -v -run '^TestLocalHistoryReal2020Replay$' . 2>&1 | tee ../../evidence/real-ui.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: OpenBarV4-real-2020-evidence
+          path: evidence/
