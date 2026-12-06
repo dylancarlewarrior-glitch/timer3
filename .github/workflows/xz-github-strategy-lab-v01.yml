@@ -1,0 +1,184 @@
+name: Xianzun GitHub strategy lab v0.1 static intake
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/xz-github-strategy-lab-v01.yml'
+permissions:
+  contents: read
+jobs:
+  intake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Collect public ranking and audit source without executing it
+        run: |
+          cat > intake.py <<'PY'
+          import ast, csv, hashlib, json, re, time, urllib.request, urllib.parse, pathlib
+          from concurrent.futures import ThreadPoolExecutor
+          from html.parser import HTMLParser
+          OUT=pathlib.Path("lab_output"); OUT.mkdir(exist_ok=True)
+          SRC=OUT/"sources"; SRC.mkdir(exist_ok=True)
+          def get(url):
+              u=urllib.parse.urlsplit(url)
+              if u.scheme!="https" or u.hostname not in ("freqle.org","raw.githubusercontent.com","github.com"):raise ValueError("unexpected host")
+              req=urllib.request.Request(url,headers={"User-Agent":"XZResearchLab/0.1 (public-source static research)"})
+              with urllib.request.urlopen(req,timeout=35) as r:
+                  final=urllib.parse.urlsplit(r.url)
+                  if final.hostname!=u.hostname:raise ValueError("redirected off expected host")
+                  raw=r.read(4_000_001)
+                  if len(raw)>4_000_000:raise ValueError("file too large")
+                  return raw
+          class Parse(HTMLParser):
+              def __init__(self):
+                  super().__init__();self.rows=[];self.row=None;self.cell=None;self.links=[]
+              def handle_starttag(self,tag,attrs):
+                  a=dict(attrs)
+                  if tag=="tr":self.row={"text":[],"links":[]}
+                  if tag in ("td","th") and self.row is not None:self.cell=[]
+                  if tag=="a" and a.get("href"):
+                      self.links.append(a["href"])
+                      if self.row is not None:self.row["links"].append(a["href"])
+              def handle_data(self,d):
+                  if self.cell is not None:self.cell.append(d)
+              def handle_endtag(self,tag):
+                  if tag in ("td","th") and self.cell is not None:
+                      self.row["text"].append(" ".join(" ".join(self.cell).split()));self.cell=None
+                  if tag=="tr" and self.row is not None:self.rows.append(self.row);self.row=None
+          def parse(raw):
+              p=Parse();p.feed(raw.decode("utf-8","replace"));return p
+          def strategy_id(h):
+              m=re.fullmatch(r"/strategy/([a-f0-9]{16})/?",urllib.parse.urlsplit(h).path)
+              return m.group(1) if m else None
+          def gh_source(h):
+              u=urllib.parse.urlsplit(h)
+              if u.scheme!="https" or u.hostname!="github.com":return None
+              p=u.path.strip("/").split("/")
+              if len(p)<5 or p[2]!="blob" or not p[-1].endswith(".py"):return None
+              if any(x in ("",".","..") for x in p):return None
+              return "https://github.com/"+"/".join(p)
+          def raw_url(h):
+              p=urllib.parse.urlsplit(h).path.strip("/").split("/")
+              return "https://raw.githubusercontent.com/"+"/".join(p[:2]+p[3:])
+          seeds=[
+           {"id":"025cc2d2f844316c","name":"EthHedgeStrategy","mode":"futures","github":"https://github.com/Homism/quant-hedge-bot/blob/main/user_data_eth/strategies/EthHedgeStrategy.py","expected_blob":"1a5c63556f3a59aa0be9d11f8b5b151ed75f906c"},
+           {"id":"662b63cb55b4e08b","name":"MultiMA_TSL_461","mode":"futures","github":"https://github.com/remiotore/ccxt-freqtrade/blob/main/strategies/MultiMA_TSL_461_20250527_0918.py","expected_blob":"e5ee2ac5cec129475314af0e4dc154db9c4b45fc"},
+           {"id":"df11a3403372e77f","name":"NotAnotherSMAOffsetStrategyHOv3","mode":"spot","github":"https://github.com/Audris-M/Data-science-trading-project/blob/main/crypto_crawler/strategies/NotAnotherSMAOffsetStrategyHOv3.py","expected_blob":"1adef8bb710a6f006cae55ce57c4b1acede56258"},
+           {"id":"seed-nfi-x7","name":"NostalgiaForInfinityX7","mode":"unknown","github":"https://github.com/iterativv/NostalgiaForInfinity/blob/main/NostalgiaForInfinityX7.py"}
+          ]
+          # Static scanner: never execute/import a strategy. Findings are triage, not proofs.
+          def audit(raw):
+              tree=ast.parse(raw.decode("utf-8-sig"))
+              imports=set();flags=set();classes=[];methods=set();attrs={}
+              for node in ast.walk(tree):
+                  if isinstance(node,ast.Import):imports.update(x.name for x in node.names)
+                  if isinstance(node,ast.ImportFrom):imports.add(node.module or "relative")
+                  if isinstance(node,ast.ClassDef):
+                      classes.append(node.name)
+                      for b in node.body:
+                          if isinstance(b,ast.Assign):
+                              for t in b.targets:
+                                  if isinstance(t,ast.Name) and t.id in ("can_short","timeframe","stoploss","position_adjustment_enable","max_entry_position_adjustment","startup_candle_count"):
+                                      try:attrs[t.id]=ast.literal_eval(b.value)
+                                      except (ValueError,TypeError):attrs[t.id]="dynamic"
+                  if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)):methods.add(node.name)
+                  if isinstance(node,ast.Call):
+                      f=node.func;name=f.attr if isinstance(f,ast.Attribute) else f.id if isinstance(f,ast.Name) else ""
+                      if name in ("shift","diff","pct_change"):
+                          v=node.args[0] if node.args else next((x.value for x in node.keywords if x.arg=="periods"),None)
+                          if isinstance(v,ast.UnaryOp) and isinstance(v.op,ast.USub):flags.add("negative_period_review")
+                      if name=="rolling" and any(k.arg=="center" and isinstance(k.value,ast.Constant) and k.value.value is True for k in node.keywords):flags.add("centered_window_review")
+                      if name in ("bfill","backfill"):flags.add("backfill_review")
+                      if name in ("eval","exec","__import__","open","system","Popen","run","urlopen","getenv"):flags.add("external_execution_or_io_review")
+                      if name in ("mean","max","min","std","quantile","sum"):flags.add("aggregation_scope_review")
+              external=[x for x in imports if x.split(".")[0] in ("os","subprocess","socket","requests","httpx","urllib","pickle","importlib","ccxt","telegram","risk_service")]
+              if external:flags.add("external_dependency_review")
+              if attrs.get("position_adjustment_enable") is not False and ("adjust_trade_position" in methods or attrs.get("position_adjustment_enable") is True):flags.add("position_adjustment_review")
+              if not isinstance(attrs.get("stoploss"),(int,float)) or attrs.get("stoploss",0)>=0 or attrs.get("stoploss",0)<=-0.99:flags.add("stoploss_review")
+              if "leverage" in methods:flags.add("dynamic_leverage_review")
+              if "populate_indicators" not in methods:flags.add("missing_indicators_review")
+              return {"classes":classes,"imports":sorted(imports),"flags":sorted(flags),"settings":attrs,"methods":sorted(methods),"ast_sha256":hashlib.sha256(ast.dump(tree,include_attributes=False).encode()).hexdigest()}
+          assert "negative_period_review" in audit(b"x = a.shift(-1)")["flags"]
+          assert "centered_window_review" in audit(b"x = a.rolling(2, center=True)")["flags"]
+          assert "position_adjustment_review" in audit(b"class S:\n position_adjustment_enable=True\n def adjust_trade_position(self):pass")["flags"]
+          assert gh_source("https://evil.example/a/b/blob/main/a.py") is None
+          ranked={};issues=[]
+          for page in (1,2):
+              try:
+                  raw=get("https://freqle.org/ranking?dir=desc&page="+str(page)+"&sort=score")
+                  (OUT/("ranking-"+str(page)+".html")).write_bytes(raw)
+                  p=parse(raw)
+                  before=len(ranked)
+                  for row in p.rows:
+                      cells=row["text"]
+                      if not cells or not re.fullmatch(r"\d+",cells[0]):continue
+                      sid=next((strategy_id(h) for h in row["links"] if strategy_id(h)),None)
+                      if not sid or sid in ranked:continue
+                      if len(ranked)>=100:break
+                      ranked[sid]={"id":sid,"rank":int(cells[0]),"name":cells[1] if len(cells)>1 else "","rank_cells":cells,"mode":"futures" if "futures" in " ".join(cells[:2]).lower() else "spot" if "spot" in " ".join(cells[:2]).lower() else "unknown"}
+                  print("RANK_PAGE",page,len(ranked)-before,flush=True)
+                  if len(ranked)==before:issues.append("page "+str(page)+" yielded no new public ranking rows")
+              except Exception as e:issues.append("page "+str(page)+": "+str(e))
+          seedmap={s["id"]:s for s in seeds}
+          for s in seeds:
+              if s["id"] in ranked:ranked[s["id"]].update({k:v for k,v in s.items() if k!="id"})
+              else:ranked[s["id"]]=dict(s,rank=None)
+          def inspect(item):
+              d=dict(item);sid=d["id"]
+              try:
+                  github=d.get("github")
+                  if not github:
+                      detail=get("https://freqle.org/strategy/"+sid)
+                      github=next((gh_source(h) for h in parse(detail).links if gh_source(h)),None)
+                  if not github:raise ValueError("no public GitHub Python source link")
+                  d["github"]=github
+                  raw=get(raw_url(github))
+                  blob=hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
+                  d["blob_sha"]=blob;d["sha256"]=hashlib.sha256(raw).hexdigest()
+                  if d.get("expected_blob") and blob!=d["expected_blob"]:d["source_changed"]=True
+                  # Archive exact bytes only; no executable extension.
+                  (SRC/(sid+".py.txt")).write_bytes(raw)
+                  d.update(audit(raw));d["status"]="static_review_pending"
+              except Exception as e:d["status"]="blocked";d["error"]=str(e)[:300]
+              return d
+          with ThreadPoolExecutor(max_workers=4) as pool:results=list(pool.map(inspect,ranked.values()))
+          seen={};seen_ast={}
+          for d in results:
+              key=d.get("sha256");ak=d.get("ast_sha256")
+              if key:
+                  if key in seen:d["duplicate_of"]=seen[key]
+                  else:seen[key]=d["id"]
+              if ak:
+                  if ak in seen_ast:d["ast_duplicate_of"]=seen_ast[ak]
+                  else:seen_ast[ak]=d["id"]
+          with (OUT/"audit.jsonl").open("w",encoding="utf-8") as f:
+              for d in results:f.write(json.dumps(d,ensure_ascii=False)+"\n")
+          fields=["id","rank","name","mode","github","blob_sha","sha256","ast_sha256","status","duplicate_of","ast_duplicate_of","source_changed","flags","settings","imports","error"]
+          with (OUT/"catalog.csv").open("w",encoding="utf-8-sig",newline="") as f:
+              w=csv.DictWriter(f,fieldnames=fields,extrasaction="ignore");w.writeheader()
+              for d in results:
+                  row={k:(json.dumps(v,ensure_ascii=False) if isinstance(v,(dict,list)) else v) for k,v in d.items()}
+                  # Spreadsheet formula injection protection for external text.
+                  for k,v in row.items():
+                      if isinstance(v,str) and v.startswith(("=","+","-","@")):row[k]="'"+v
+                  w.writerow(row)
+          summary={"rank_rows":sum(x.get("rank") is not None for x in results),"total_candidates":len(results),"sources_read":len(seen)+sum(bool(x.get("duplicate_of")) for x in results),"unique_exact_sources":len(seen),"unique_ast_sources":len(seen_ast),"blocked":sum(x["status"]=="blocked" for x in results),"issues":issues,"stage":"static_triage_only","approved_for_execution":0,"backtests":0}
+          (OUT/"summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
+          print("LAB_SUMMARY",json.dumps(summary),flush=True)
+          for d in results:
+              if d["id"] in seedmap:print("SEED",json.dumps({k:d.get(k) for k in ("id","name","status","blob_sha","flags","settings","error")}),flush=True)
+          assert len(results)>=4
+          assert summary["sources_read"]>0,"No source could be inspected"
+          PY
+          python -m py_compile intake.py
+          python -u intake.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xianzun-strategy-lab-intake
+          path: |
+            lab_output/
+            intake.py
