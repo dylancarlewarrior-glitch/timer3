@@ -1,0 +1,234 @@
+name: EMA200 SMA55 first retest RSI exits 5m to 1h
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-ema200-sma55-first-retest-rsi-20261206.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    strategy:
+      fail-fast: false
+      matrix:
+        year: [2021, 2022, 2023, 2024, 2025, 2026]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      YEAR: ${{ matrix.year }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Backtest real one-minute ETH data
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, json, os
+          from concurrent.futures import ThreadPoolExecutor
+          from urllib.error import HTTPError
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          YEAR=int(os.environ["YEAR"])
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          def ms(x):return int(pd.Timestamp(x,tz="UTC").timestamp()*1000)
+          last="2026-11" if YEAR==2026 else f"{YEAR}-12"
+          months=pd.period_range(f"{YEAR-1}-10",last,freq="M").astype(str).tolist()
+          required=[m for m in months if m>=f"{YEAR}-01"]
+          def download(item):
+              kind,m=item
+              path=f"klines/ETHUSDT/1m/ETHUSDT-1m-{m}.zip" if kind=="k" else f"fundingRate/ETHUSDT/ETHUSDT-fundingRate-{m}.zip"
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=90) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                          assert z.testzip() is None
+                          df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      return kind,m,df.iloc[:,[0,1,2,3,4] if kind=="k" else [0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                  except Exception:
+                      if attempt==3:raise
+                      time.sleep(2**attempt)
+          with ThreadPoolExecutor(max_workers=8) as pool:
+              rows=list(pool.map(download,[("k",m) for m in months]+[("f",m) for m in required]))
+          k=np.concatenate([a for kind,m,a in rows if kind=="k"])
+          f=np.concatenate([a for kind,m,a in rows if kind=="f"])
+          ts=k[:,0].astype(np.int64)
+          start=ms(months[0]+"-01");end=ms("2026-12-01" if YEAR==2026 else f"{YEAR+1}-01-01")
+          assert np.array_equal(ts,np.arange(start,end,60000)),(len(ts),start,end)
+          assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+          beg=np.searchsorted(ts,ms(f"{YEAR}-01-01"))
+          assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
+          fi=np.rint((f[:,0]-start)/60000).astype(np.int64)
+          assert np.all((fi>=beg)&(fi<len(ts))) and np.max(np.abs(f[:,0]-(start+fi*60000)))<60000 and len(np.unique(fi))==len(fi)
+          assert np.max(np.diff(fi))<=480 and fi[0]-beg<=480 and len(ts)-fi[-1]<=481
+          fund=np.zeros(len(ts));fund[fi]=f[:,1]
+          op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+          print("DATA",YEAR,len(ts),len(f),flush=True)
+          @njit
+          def ema(x,n):
+              a=np.full(len(x),np.nan);a[n-1]=np.mean(x[:n])
+              for i in range(n,len(x)):a[i]=a[i-1]+2/(n+1)*(x[i]-a[i-1])
+              return a
+          @njit
+          def sma(x,n):
+              a=np.full(len(x),np.nan);s=0.
+              for i in range(len(x)):
+                  s+=x[i]
+                  if i>=n:s-=x[i-n]
+                  if i>=n-1:a[i]=s/n
+              return a
+          @njit
+          def rsi(x,n):
+              a=np.full(len(x),np.nan);g=0.;l=0.
+              for j in range(1,n+1):
+                  d=x[j]-x[j-1];g+=max(d,0)/n;l+=max(-d,0)/n
+              for j in range(n,len(x)):
+                  if j>n:
+                      d=x[j]-x[j-1];g=(g*(n-1)+max(d,0))/n;l=(l*(n-1)+max(-d,0))/n
+                  a[j]=100*g/(g+l) if g+l>0 else 50.
+              return a
+          @njit
+          def signals(o,h,l,c,fast,slow,confirm_next):
+              sig=np.zeros(len(c),np.int8)
+              d=0;stage=0;touch=-1;crosses=0;breaks=0;touches=0
+              for j in range(3,len(c)):
+                  if not np.isfinite(slow[j-1]) or not np.isfinite(fast[j-1]):continue
+                  if fast[j]>slow[j] and fast[j-1]<=slow[j-1]:
+                      d=1;stage=1;touch=-1;crosses+=1;continue
+                  if fast[j]<slow[j] and fast[j-1]>=slow[j-1]:
+                      d=-1;stage=1;touch=-1;crosses+=1;continue
+                  if d==0 or stage==0:continue
+                  if d*(fast[j]-slow[j])<=0:
+                      d=0;stage=0;continue
+                  # Require a separate, subsequent price close crossover of SMA55.
+                  # EMA200 also acts as price-side boundary at breakout/entry.
+                  if stage==1:
+                      if d*(c[j]-fast[j])>0 and d*(c[j-1]-fast[j-1])<=0 and d*(c[j]-slow[j])>0:
+                          stage=2;breaks+=1
+                      continue
+                  if d*(c[j]-fast[j])<=0:
+                      stage=0;continue
+                  if stage==2:
+                      if not (l[j]<=fast[j] if d==1 else h[j]>=fast[j]):continue
+                      touch=j;stage=3;touches+=1
+                  if j-touch>confirm_next:
+                      stage=0;continue
+                  b=abs(c[j]-o[j])
+                  good=d*(c[j]-o[j])>0 and b>max(abs(c[j-1]-o[j-1]),abs(c[j-2]-o[j-2]),abs(c[j-3]-o[j-3]))
+                  if good and d*(c[j]-slow[j])>0:
+                      sig[j]=d;stage=0
+                  elif j-touch==confirm_next:
+                      stage=0
+              return sig,crosses,breaks,touches
+          @njit
+          def valid_entry(d,r,mode):
+              # Normalize long and short to identical oscillator orientation.
+              x=r if d==1 else 100-r
+              return np.isfinite(x) and (30 if mode==0 else 50)<x<70
+          @njit
+          def reason(d,r,mode):
+              x=r if d==1 else 100-r
+              if x>=70:return 1
+              if x<=(30 if mode==0 else 50):return -1
+              return 0
+          @njit
+          def engine(op,hi,lo,cl,fund,sig,r,n,beg,lev,mode,cost):
+              cash=1000.;peak=cash;dd=0.;side=0;qty=0.;ep=0.;before=0.
+              fee=.0005*cost;skid=.0002*cost;mm=.005
+              opens=0;closes=0;wins=0;gp=0.;gl=0.;fees=0.;funding=0.;targets=0;stops=0;liq=0;other=0;busy=0;skip=0;longs=0;shorts=0
+              for i in range(beg,len(op)):
+                  old=side
+                  if side:
+                      fc=-side*qty*op[i]*fund[i];cash+=fc;funding+=fc
+                  if i%n==0:
+                      j=i//n-1
+                      if side:
+                          why=reason(side,r[j],mode)
+                          if why!=0:
+                              px=op[i]*(1-side*skid);ff=qty*px*fee
+                              cash+=side*qty*(px-ep)-ff;fees+=ff;side=0
+                              if why==1:targets+=1
+                              else:stops+=1
+                      if sig[j]!=0:
+                          if old!=0:busy+=1
+                          elif cash>0:
+                              d=sig[j]
+                              if valid_entry(d,r[j],mode):
+                                  side=d;before=cash;ep=op[i]*(1+d*skid);qty=cash*lev/ep
+                                  ff=qty*ep*fee;cash-=ff;fees+=ff;opens+=1
+                                  if d==1:longs+=1
+                                  else:shorts+=1
+                              else:skip+=1
+                  if side:
+                      # Approximate liquidation only, no arbitrary price stop.
+                      lp=(ep-side*cash/qty)/(1-side*mm)
+                      if lp>0 and (lo[i]<=lp if side==1 else hi[i]>=lp):
+                          raw=min(op[i],lp) if side==1 else max(op[i],lp)
+                          px=raw*(1-side*skid);ff=qty*px*fee
+                          cash=max(0.,cash+side*qty*(px-ep)-ff);fees+=ff;side=0;liq+=1
+                  if side and i==len(op)-1:
+                      px=cl[i]*(1-side*skid);ff=qty*px*fee
+                      cash=max(0.,cash+side*qty*(px-ep)-ff);fees+=ff;side=0;other+=1
+                  if side==0 and opens>closes:
+                      pnl=cash-before;closes+=1
+                      if pnl>0:wins+=1;gp+=pnl
+                      else:gl-=pnl
+                  eq=max(0.,cash+side*qty*(cl[i]-ep)) if side else cash
+                  peak=max(peak,eq);dd=max(dd,1-eq/peak)
+                  if cash<=0 and side==0:break
+              return cash,dd,opens,closes,wins,gp,gl,fees,funding,targets,stops,liq,other,busy,skip,longs,shorts
+          # Synthetic crossover -> separate price breakout -> first retest -> no second trade.
+          o=np.array([99.,99.,99.,99.,99.,99.,102.,100.1,101.,100.1,101.])
+          c=np.array([99.,99.,99.,99.,99.,101.,102.,103.,101.,103.,101.])
+          h=np.maximum(o,c)+.2;l=np.minimum(o,c)-.2;l[7]=99.9;l[9]=99.9
+          fast=np.full(len(c),100.);slow=np.full(len(c),99.5);slow[:4]=100.5
+          for d in (1,-1):
+              oo,hh,ll,cc,ff,ee=(o,h,l,c,fast,slow) if d==1 else (200-o,200-l,200-h,200-c,200-fast,200-slow)
+              s,xc,bc,tc=signals(oo,hh,ll,cc,ff,ee,0)
+              assert s[4]==s[5]==0 and s[7]==d and s[9]==0 and np.count_nonzero(s)==1 and (xc,bc,tc)==(1,1,1),(d,s,xc,bc,tc)
+              # First retest weak; immediate confirmation allowed only in variant B.
+              o2=oo.copy();c2=cc.copy();h2=hh.copy();l2=ll.copy()
+              o2[7]=100+d*.1;c2[7]=100+d*.2;h2[7]=max(o2[7],c2[7])+.2;l2[7]=min(o2[7],c2[7])-.2
+              o2[8]=100+d*.5;c2[8]=100+d*4;h2[8]=max(o2[8],c2[8])+.2;l2[8]=min(o2[8],c2[8])-.2
+              a,_,_,_=signals(o2,h2,l2,c2,ff,ee,0);b,_,_,_=signals(o2,h2,l2,c2,ff,ee,1)
+              assert np.count_nonzero(a)==0 and b[8]==d and np.count_nonzero(b)==1,(d,a,b)
+              for mode in (0,1):
+                  for why in (-1,1):
+                      p=np.array([100.,100.,100.,100.,100+d*why,100+d*why])
+                      sg=np.zeros(6,np.int8);sg[1]=d
+                      rr=np.full(6,60.);rr[3]=75. if why==1 else (25. if mode==0 else 45.)
+                      if d==-1:rr=100-rr
+                      z=engine(p,p,p,p,np.zeros(6),sg,rr,1,2,1,mode,1.)
+                      assert z[2]==z[3]==1 and z[4]==int(why==1) and z[9]==int(why==1) and z[10]==int(why==-1),z
+          print("CROSS_RETEST_RSI_TESTS_PASSED",flush=True)
+          out=[]
+          for n in (5,15,30,60):
+              o=op[::n];h=hi.reshape(-1,n).max(axis=1);l=lo.reshape(-1,n).min(axis=1);c=cl[n-1::n]
+              f=sma(c,55);e=ema(c,200);r=rsi(c,14)
+              for confirm_next in (0,1):
+                  sig,xc,bc,tc=signals(o,h,l,c,f,e,confirm_next)
+                  cut=len(c)//2
+                  pre,_,_,_=signals(o[:cut],h[:cut],l[:cut],c[:cut],f[:cut],e[:cut],confirm_next)
+                  assert np.array_equal(pre,sig[:cut])
+                  print("SIGNALS",n,confirm_next,xc,bc,tc,int(np.count_nonzero(sig[beg//n-1:])),flush=True)
+                  for mode in (0,1):
+                      for lev,cost in ((1,1.),(2,1.),(5,1.),(1,2.)):
+                          z=engine(op,hi,lo,cl,fund,sig,r,n,beg,lev,mode,cost)
+                          d=dict(zip(("equity","dd","opens","closes","wins","gp","gl","fees","funding","rsi_target","rsi_stop","liquidations_approx","end_exits","busy","rsi_skips","longs","shorts"),z))
+                          assert d["opens"]==d["closes"]==d["rsi_target"]+d["rsi_stop"]+d["liquidations_approx"]+d["end_exits"],d
+                          d.update(year=YEAR,minutes=n,confirm_next=confirm_next,mode=mode,lev=lev,cost=cost,ret=d["equity"]/1000-1,win=d["wins"]/d["closes"] if d["closes"] else None,pf=d["gp"]/d["gl"] if d["gl"] else None,realized_rr=(d["gp"]/d["wins"])/(d["gl"]/(d["closes"]-d["wins"])) if d["wins"] and d["closes"]>d["wins"] and d["gl"] else None)
+                          out.append(d);print("RESULT",json.dumps(d),flush=True)
+          pd.DataFrame(out).to_csv(f"annual-{YEAR}.csv",index=False)
+          assert len(out)==64
+          print("COMPLETE",YEAR,len(out),flush=True)
+          PY
+          python -m py_compile backtest.py
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ema200-sma55-rsi-${{ matrix.year }}
+          path: |
+            annual-*.csv
+            backtest.py
