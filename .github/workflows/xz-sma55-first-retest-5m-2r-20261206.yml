@@ -1,0 +1,215 @@
+name: SMA55 first retest 5m fixed 2R
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-sma55-first-retest-5m-2r-20261206.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    strategy:
+      fail-fast: false
+      matrix:
+        year: [2021, 2022, 2023, 2024, 2025, 2026]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      YEAR: ${{ matrix.year }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Backtest real one-minute ETH data
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, json, os
+          from concurrent.futures import ThreadPoolExecutor
+          from urllib.error import HTTPError
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          YEAR=int(os.environ["YEAR"])
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          def ms(x):return int(pd.Timestamp(x,tz="UTC").timestamp()*1000)
+          last="2026-11" if YEAR==2026 else f"{YEAR}-12"
+          months=pd.period_range(f"{YEAR-1}-10",last,freq="M").astype(str).tolist()
+          required=[m for m in months if m>=f"{YEAR}-01"]
+          def download(item):
+              kind,m=item
+              path=f"klines/ETHUSDT/1m/ETHUSDT-1m-{m}.zip" if kind=="k" else f"fundingRate/ETHUSDT/ETHUSDT-fundingRate-{m}.zip"
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=90) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                          assert z.testzip() is None
+                          df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      return kind,m,df.iloc[:,[0,1,2,3,4] if kind=="k" else [0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                  except Exception:
+                      if attempt==3:raise
+                      time.sleep(2**attempt)
+          with ThreadPoolExecutor(max_workers=8) as pool:
+              rows=list(pool.map(download,[("k",m) for m in months]+[("f",m) for m in required]))
+          k=np.concatenate([a for kind,m,a in rows if kind=="k"])
+          f=np.concatenate([a for kind,m,a in rows if kind=="f"])
+          ts=k[:,0].astype(np.int64)
+          start=ms(months[0]+"-01");end=ms("2026-12-01" if YEAR==2026 else f"{YEAR+1}-01-01")
+          assert np.array_equal(ts,np.arange(start,end,60000)),(len(ts),start,end)
+          assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+          beg=np.searchsorted(ts,ms(f"{YEAR}-01-01"))
+          assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
+          fi=np.rint((f[:,0]-start)/60000).astype(np.int64)
+          assert np.all((fi>=beg)&(fi<len(ts))) and np.max(np.abs(f[:,0]-(start+fi*60000)))<60000 and len(np.unique(fi))==len(fi)
+          assert np.max(np.diff(fi))<=480 and fi[0]-beg<=480 and len(ts)-fi[-1]<=481
+          fund=np.zeros(len(ts));fund[fi]=f[:,1]
+          op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+          print("DATA",YEAR,len(ts),len(f),flush=True)
+          @njit
+          def sma(x,n):
+              a=np.full(len(x),np.nan);s=0.
+              for i in range(len(x)):
+                  s+=x[i]
+                  if i>=n:s-=x[i-n]
+                  if i>=n-1:a[i]=s/n
+              return a
+          @njit
+          def signals(o,h,l,c,ma,confirm_next):
+              sig=np.zeros(len(c),np.int8)
+              sl=np.full(len(c),np.nan)
+              direction=0; touched=-1; touch_stop=np.nan
+              last_h=np.nan;last_l=np.nan
+              crosses=0;touches=0
+              for j in range(4,len(c)):
+                  p=j-2
+                  if h[p]>h[p-2] and h[p]>h[p-1] and h[p]>h[p+1] and h[p]>h[p+2]:last_h=h[p]
+                  if l[p]<l[p-2] and l[p]<l[p-1] and l[p]<l[p+1] and l[p]<l[p+2]:last_l=l[p]
+                  if not np.isfinite(ma[j-1]) or not np.isfinite(ma[j]):continue
+                  # A fresh close crossover starts one new setup; the breakout bar itself cannot be a retest.
+                  if c[j]>ma[j] and c[j-1]<=ma[j-1]:
+                      direction=1;touched=-1;touch_stop=np.nan;crosses+=1;continue
+                  if c[j]<ma[j] and c[j-1]>=ma[j-1]:
+                      direction=-1;touched=-1;touch_stop=np.nan;crosses+=1;continue
+                  if direction==0:continue
+                  d=direction
+                  if d*(c[j]-ma[j])<=0:
+                      direction=0;continue
+                  if touched==-1:
+                      if not (l[j]<=ma[j] if d==1 else h[j]>=ma[j]):continue
+                      touched=j;touches+=1;touch_stop=last_l if d==1 else last_h
+                  # Only first touch, optionally its immediate next bar; no second retest.
+                  if j-touched>confirm_next:
+                      direction=0;continue
+                  b=abs(c[j]-o[j])
+                  good=d*(c[j]-o[j])>0 and b>max(abs(c[j-1]-o[j-1]),abs(c[j-2]-o[j-2]),abs(c[j-3]-o[j-3]))
+                  if good:
+                      if np.isfinite(touch_stop) and touch_stop>0 and d*(c[j]-touch_stop)>0:
+                          sig[j]=d;sl[j]=touch_stop
+                      direction=0
+                  elif j-touched==confirm_next:
+                      direction=0
+              return sig,sl,crosses,touches
+          @njit
+          def engine(op,hi,lo,cl,fund,sig,sl,n,beg,lev):
+              cash=1000.;peak=cash;dd=0.;side=0;qty=0.;ep=0.;stop=0.;tp=0.;before=0.
+              fee=.0005;skid=.0002;mm=.005
+              opens=0;closes=0;wins=0;gp=0.;gl=0.;fees=0.;funding=0.;longs=0;shorts=0;skips=0;liq=0;targets=0;stops=0;end_exits=0;busy=0
+              for i in range(beg,len(op)):
+                  old=side
+                  if side:
+                      fc=-side*qty*op[i]*fund[i];cash+=fc;funding+=fc
+                  if i%n==0:
+                      j=i//n-1
+                      if sig[j]!=0:
+                          if old!=0:busy+=1
+                          elif cash>0:
+                              d=sig[j];p=op[i]*(1+d*skid);s=sl[j]
+                              if np.isfinite(s) and s>0 and d*(op[i]-s)>0 and d*(p-s)>0:
+                                  side=d;before=cash;ep=p;stop=s;tp=p+d*2*abs(p-s)
+                                  qty=cash*lev/p;ff=qty*p*fee;cash-=ff;fees+=ff;opens+=1
+                                  if d==1:longs+=1
+                                  else:shorts+=1
+                              else:skips+=1
+                  if side:
+                      lp=(ep-side*cash/qty)/(1-side*mm)
+                      liquidation_first=lp>0 and side*(lp-stop)>0
+                      effective=lp if liquidation_first else stop
+                      hit=lo[i]<=effective if side==1 else hi[i]>=effective
+                      if hit:
+                          raw=min(op[i],effective) if side==1 else max(op[i],effective)
+                          px=raw*(1-side*skid);ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff;fees+=ff;side=0
+                          if liquidation_first:liq+=1
+                          else:stops+=1
+                          cash=max(0.,cash)
+                      elif hi[i]>=tp if side==1 else lo[i]<=tp:
+                          px=tp*(1-side*skid);ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff;fees+=ff;side=0;targets+=1
+                  if side and i==len(op)-1:
+                      px=cl[i]*(1-side*skid);ff=qty*px*fee
+                      cash+=side*qty*(px-ep)-ff;fees+=ff;side=0;end_exits+=1
+                  if side==0 and opens>closes:
+                      pnl=cash-before;closes+=1
+                      if pnl>0:wins+=1;gp+=pnl
+                      else:gl-=pnl
+                  eq=cash+side*qty*(cl[i]-ep) if side else cash
+                  peak=max(peak,eq);dd=max(dd,1-eq/peak)
+                  if cash<=0 and side==0:break
+              return cash,dd,opens,closes,wins,gp,gl,fees,funding,longs,shorts,skips,liq,targets,stops,end_exits,busy
+          # Synthetic first retest: known swing at bar 2, breakout at 5, retest at 7.
+          o=np.array([99.,99.,98.,99.,99.,99.,102.,100.1,101.,100.1,101.])
+          c=np.array([99.,99.,98.,99.,99.,101.,102.,103.,101.,103.,101.])
+          h=np.maximum(o,c)+.2;l=np.minimum(o,c)-.2
+          l[2]=96.;l[7]=99.9;l[9]=99.9
+          ma=np.full(len(c),100.)
+          for d in (1,-1):
+              oo,hh,ll,cc,mm0=(o,h,l,c,ma) if d==1 else (200-o,200-l,200-h,200-c,200-ma)
+              s,ss,_,_=signals(oo,hh,ll,cc,mm0,0)
+              assert s[5]==0 and s[7]==d and s[9]==0 and np.count_nonzero(s)==1,(d,s)
+              assert ss[7]==(96. if d==1 else 104.)
+              # First touch weak, next candle large; strict rejects, optional next confirms.
+              oo2=oo.copy();cc2=cc.copy();hh2=hh.copy();ll2=ll.copy()
+              oo2[7]=100+d*.1;cc2[7]=100+d*.2
+              hh2[7]=max(oo2[7],cc2[7])+.2;ll2[7]=min(oo2[7],cc2[7])-.2
+              oo2[8]=100+d*.5;cc2[8]=100+d*4
+              hh2[8]=max(oo2[8],cc2[8])+.2;ll2[8]=min(oo2[8],cc2[8])-.2
+              a,_,_,_=signals(oo2,hh2,ll2,cc2,mm0,0);b,_,_,_=signals(oo2,hh2,ll2,cc2,mm0,1)
+              assert np.count_nonzero(a)==0 and b[8]==d and b[9]==0,(d,a,b)
+              # 2R full exit and stop-first collision on one-minute execution.
+              oo3=np.full(5,100.);hh3=oo3.copy();ll3=oo3.copy();cc3=oo3.copy()
+              if d==1:hh3[3]=105.
+              else:ll3[3]=95.
+              ss3=np.full(5,np.nan);ss3[1]=100-d*2
+              sg3=np.zeros(5,np.int8);sg3[1]=d
+              z=engine(oo3,hh3,ll3,cc3,np.zeros(5),sg3,ss3,1,2,1)
+              assert z[2]==z[3]==z[4]==z[13]==1 and z[14]==0,z
+              if d==1:ll3[3]=97.
+              else:hh3[3]=103.
+              z=engine(oo3,hh3,ll3,cc3,np.zeros(5),sg3,ss3,1,2,1)
+              assert z[2]==z[3]==z[14]==1 and z[13]==0 and z[4]==0,z
+          print("FIRST_RETEST_AND_2R_TESTS_PASSED",flush=True)
+          n=5
+          o=op[::n];h=hi.reshape(-1,n).max(axis=1);l=lo.reshape(-1,n).min(axis=1);c=cl[n-1::n]
+          ma=sma(c,55);out=[]
+          for confirm_next in (0,1):
+              sig,sl,crosses,touches=signals(o,h,l,c,ma,confirm_next)
+              print("SIGNALS",confirm_next,int((sig[beg//n-1:]>0).sum()),int((sig[beg//n-1:]<0).sum()),flush=True)
+              for lev in (1,2,5):
+                  z=engine(op,hi,lo,cl,fund,sig,sl,n,beg,lev)
+                  d=dict(zip(("equity","dd","opens","closes","wins","gp","gl","fees","funding","longs","shorts","skips","liquidations_approx","targets","stops","end_exits","busy"),z))
+                  assert d["opens"]==d["closes"]==d["targets"]+d["stops"]+d["end_exits"]+d["liquidations_approx"],d
+                  d.update(year=YEAR,minutes=n,confirm_next=confirm_next,lev=lev,ret=d["equity"]/1000-1,win=d["wins"]/d["closes"] if d["closes"] else None,pf=d["gp"]/d["gl"] if d["gl"] else None)
+                  out.append(d);print("RESULT",json.dumps(d),flush=True)
+          pd.DataFrame(out).to_csv(f"annual-{YEAR}.csv",index=False)
+          assert len(out)==6
+          print("COMPLETE",YEAR,len(out),flush=True)
+          PY
+          python -m py_compile backtest.py
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sma55-first-retest-${{ matrix.year }}
+          path: |
+            annual-*.csv
+            backtest.py
