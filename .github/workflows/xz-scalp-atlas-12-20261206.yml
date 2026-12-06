@@ -1,0 +1,386 @@
+name: Scalping atlas 12 families 2021-26
+on:
+  push:
+    paths:
+      - '.github/workflows/xz-scalp-atlas-12-20261206.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  backtest:
+    strategy:
+      fail-fast: false
+      matrix:
+        year: [2021, 2022, 2023, 2024, 2025, 2026]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      YEAR: ${{ matrix.year }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install numpy pandas numba
+      - name: Backtest real one-minute ETH data
+        run: |
+          cat > backtest.py <<'PY'
+          import io, zipfile, urllib.request, time, json, os
+          from concurrent.futures import ThreadPoolExecutor
+          from urllib.error import HTTPError
+          import numpy as np
+          import pandas as pd
+          from numba import njit
+          YEAR=int(os.environ["YEAR"])
+          BASE="https://data.binance.vision/data/futures/um/monthly"
+          def ms(x):return int(pd.Timestamp(x,tz="UTC").timestamp()*1000)
+          last="2026-11" if YEAR==2026 else f"{YEAR}-12"
+          months=pd.period_range(f"{YEAR-1}-10",last,freq="M").astype(str).tolist()
+          required=[m for m in months if m>=f"{YEAR}-01"]
+          def download(item):
+              kind,m=item
+              path=f"klines/ETHUSDT/1m/ETHUSDT-1m-{m}.zip" if kind=="k" else f"fundingRate/ETHUSDT/ETHUSDT-fundingRate-{m}.zip"
+              for attempt in range(4):
+                  try:
+                      with urllib.request.urlopen(BASE+"/"+path,timeout=90) as r: raw=r.read()
+                      with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                          assert z.testzip() is None
+                          df=pd.read_csv(z.open(z.namelist()[0]),header=None)
+                      return kind,m,df.iloc[:,[0,1,2,3,4,5,9] if kind=="k" else [0,2]].apply(pd.to_numeric,errors="coerce").dropna().to_numpy()
+                  except Exception:
+                      if attempt==3:raise
+                      time.sleep(2**attempt)
+          with ThreadPoolExecutor(max_workers=8) as pool:
+              rows=list(pool.map(download,[("k",m) for m in months]+[("f",m) for m in required]))
+          k=np.concatenate([a for kind,m,a in rows if kind=="k"])
+          f=np.concatenate([a for kind,m,a in rows if kind=="f"])
+          ts=k[:,0].astype(np.int64)
+          start=ms(months[0]+"-01");end=ms("2026-12-01" if YEAR==2026 else f"{YEAR+1}-01-01")
+          assert np.array_equal(ts,np.arange(start,end,60000)),(len(ts),start,end)
+          assert np.isfinite(k).all() and np.all(k[:,1:5]>0) and np.all(k[:,2]>=np.maximum(k[:,1],k[:,4])) and np.all(k[:,3]<=np.minimum(k[:,1],k[:,4]))
+          beg=np.searchsorted(ts,ms(f"{YEAR}-01-01"))
+          assert np.isfinite(f).all() and np.all(np.diff(f[:,0])>0)
+          fi=np.rint((f[:,0]-start)/60000).astype(np.int64)
+          assert np.all((fi>=beg)&(fi<len(ts))) and np.max(np.abs(f[:,0]-(start+fi*60000)))<60000 and len(np.unique(fi))==len(fi)
+          assert np.max(np.diff(fi))<=480 and fi[0]-beg<=480 and len(ts)-fi[-1]<=481
+          fund=np.zeros(len(ts));fund[fi]=f[:,1]
+          op,hi,lo,cl=[np.ascontiguousarray(k[:,i]) for i in range(1,5)]
+          print("DATA",YEAR,len(ts),len(f),flush=True)
+          # Independent research implementations, NOT proprietary signal reproductions.
+          assert np.all(k[:,5]>=0) and np.all(k[:,6]>=0) and np.all(k[:,6]<=k[:,5]+1e-6)
+          vol=k[:,5];buy=k[:,6]
+          def arr(x):return np.ascontiguousarray(x,dtype=np.float64)
+          def ser(x):return pd.Series(x)
+          def ema(x,n):return arr(ser(x).ewm(span=n,adjust=False,min_periods=n).mean())
+          def sma(x,n):return arr(ser(x).rolling(n).mean())
+          def rma(x,n):return arr(ser(x).ewm(alpha=1/n,adjust=False,min_periods=n).mean())
+          def highest(x,n):return arr(ser(x).rolling(n).max())
+          def lowest(x,n):return arr(ser(x).rolling(n).min())
+          def prev(x):return np.r_[np.nan,x[:-1]]
+          def cross(x,y):
+              if np.ndim(y)==0:y=np.full(len(x),y)
+              return np.where((x>y)&(prev(x)<=prev(y)),1,np.where((x<y)&(prev(x)>=prev(y)),-1,0)).astype(np.int8)
+          def tr(h,l,c):return np.maximum(h-l,np.maximum(abs(h-prev(c)),abs(l-prev(c))))
+          def atr(h,l,c,n):return rma(tr(h,l,c),n)
+          def rsi(c,n):
+              d=c-prev(c);g=rma(np.maximum(d,0),n);ll=rma(np.maximum(-d,0),n)
+              return 100*g/np.maximum(g+ll,1e-15)
+          def adx(h,l,c,n=14):
+              u=h-prev(h);d=prev(l)-l;t=atr(h,l,c,n)
+              p=100*rma(np.where((u>d)&(u>0),u,0),n)/np.maximum(t,1e-15)
+              m=100*rma(np.where((d>u)&(d>0),d,0),n)/np.maximum(t,1e-15)
+              return rma(100*abs(p-m)/np.maximum(p+m,1e-15),n),p,m
+          def linreg(x,n):
+              t=np.arange(n,dtype=float);w=1/n+(t-t.mean())*(n-1-t.mean())/((t-t.mean())**2).sum()
+              z=np.full(len(x),np.nan);z[n-1:]=np.convolve(x,w[::-1],mode="valid");return z
+          def flip(d):return np.where((d!=0)&(d!=prev(d)),d,0).astype(np.int8)
+          def mask(s,up,dn):return np.where(((s==1)&up)|((s==-1)&dn),s,0).astype(np.int8)
+          def direction(up,dn):return np.where(up,1,np.where(dn,-1,0)).astype(np.int8)
+          @njit
+          def ratchet(c,loss):
+              t=np.full(len(c),np.nan);d=np.zeros(len(c),np.int8)
+              for j in range(1,len(c)):
+                  if not np.isfinite(loss[j]):continue
+                  p=t[j-1]
+                  if not np.isfinite(p):p=c[j-1]
+                  if c[j]>p and c[j-1]>p:t[j]=max(p,c[j]-loss[j])
+                  elif c[j]<p and c[j-1]<p:t[j]=min(p,c[j]+loss[j])
+                  elif c[j]>p:t[j]=c[j]-loss[j]
+                  else:t[j]=c[j]+loss[j]
+                  d[j]=1 if c[j]>t[j] else -1
+              return t,d
+          @njit
+          def bands(c,lower,upper):
+              a=lower.copy();b=upper.copy();d=np.zeros(len(c),np.int8);t=np.full(len(c),np.nan)
+              for j in range(1,len(c)):
+                  if not np.isfinite(a[j]) or not np.isfinite(b[j]):continue
+                  if not np.isfinite(a[j-1]):d[j]=1;t[j]=a[j];continue
+                  if c[j-1]>a[j-1]:a[j]=max(a[j],a[j-1])
+                  if c[j-1]<b[j-1]:b[j]=min(b[j],b[j-1])
+                  d[j]=d[j-1]
+                  if d[j-1]<0 and c[j]>b[j-1]:d[j]=1
+                  elif d[j-1]>0 and c[j]<a[j-1]:d[j]=-1
+                  t[j]=a[j] if d[j]>0 else b[j]
+              return t,d
+          @njit
+          def halftrend(h,l,c,hh,ll,hm,lm,a):
+              d=np.zeros(len(c),np.int8);t=np.full(len(c),np.nan)
+              trend=0;nexttrend=0;maxlow=l[0];minhigh=h[0];up=l[0];dn=h[0]
+              for j in range(1,len(c)):
+                  if not np.isfinite(hm[j]):continue
+                  if nexttrend==1:
+                      maxlow=max(ll[j],maxlow)
+                      if hm[j]<maxlow and c[j]<l[j-1]:
+                          trend=1;nexttrend=0;minhigh=hh[j]
+                  else:
+                      minhigh=min(hh[j],minhigh)
+                      if lm[j]>minhigh and c[j]>h[j-1]:
+                          trend=0;nexttrend=1;maxlow=ll[j]
+                  if trend==0:
+                      if d[j-1]==-1:up=dn
+                      else:up=max(maxlow,up)
+                      t[j]=up-a[j]
+                      d[j]=1
+                  else:
+                      if d[j-1]==1:dn=up
+                      else:dn=min(minhigh,dn)
+                      t[j]=dn+a[j]
+                      d[j]=-1
+              return t,d
+          @njit
+          def divsignals(h,l,c,r):
+              s=np.zeros(len(c),np.int8);lastH=np.nan;lastL=np.nan;rh=np.nan;rl=np.nan
+              for j in range(4,len(c)):
+                  p=j-2
+                  if h[p]>h[p-2] and h[p]>h[p-1] and h[p]>h[p+1] and h[p]>h[p+2]:
+                      if h[p]>lastH and r[p]<rh:s[j]=-1
+                      lastH=h[p];rh=r[p]
+                  if l[p]<l[p-2] and l[p]<l[p-1] and l[p]<l[p+1] and l[p]<l[p+2]:
+                      if l[p]<lastL and r[p]>rl:s[j]=1
+                      lastL=l[p];rl=r[p]
+              return s
+          @njit
+          def knn(c,f):
+              # Causal Lorentzian research proxy: 4-bar labels, 8 nearest, 1000-bar rolling window, stride 4.
+              d=np.zeros(len(c),np.int8)
+              for j in range(1000,len(c)):
+                  if not np.all(np.isfinite(f[j])):continue
+                  best=np.full(8,1e30);labels=np.zeros(8)
+                  for k in range(j-1000,j-3,4):
+                      if not np.all(np.isfinite(f[k])):continue
+                      dist=0.
+                      for m in range(f.shape[1]):dist+=np.log1p(abs(f[j,m]-f[k,m]))
+                      worst=np.argmax(best)
+                      if dist<best[worst]:
+                          best[worst]=dist;labels[worst]=np.sign(c[k+4]-c[k])
+                  vote=labels.sum()
+                  d[j]=1 if vote>=2 else (-1 if vote<=-2 else 0)
+              return d
+          @njit
+          def smc(o,h,l,c,a,session,trend,strict):
+              sig=np.zeros(len(c),np.int8);stop=np.full(len(c),np.nan)
+              ph=np.nan;pl=np.nan;d=0;stage=0;age=0;ext=0.;zlo=0.;zhi=0.;structure=0
+              for j in range(4,len(c)):
+                  p=j-2
+                  if h[p]>h[p-2] and h[p]>h[p-1] and h[p]>h[p+1] and h[p]>h[p+2]:ph=h[p]
+                  if l[p]<l[p-2] and l[p]<l[p-1] and l[p]<l[p+1] and l[p]<l[p+2]:pl=l[p]
+                  if np.isfinite(ph) and c[j]>ph:structure=1
+                  if np.isfinite(pl) and c[j]<pl:structure=-1
+                  if stage and j-age>20:stage=0
+                  if stage and ((d==1 and l[j]<ext) or (d==-1 and h[j]>ext)):stage=0
+                  if stage==2 and j>age:
+                      if l[j]<=zhi and h[j]>=zlo and d*(c[j]-(zlo+zhi)/2)>0:
+                          if session[j] and (not strict or (trend[j]==d and structure==d)):
+                              sig[j]=d;stop[j]=ext-d*.1*a[j]
+                          stage=0
+                  if stage==1 and j>age:
+                      if d*(c[j]-o[j])>a[j] and ((d==1 and l[j]>h[j-2]) or (d==-1 and h[j]<l[j-2])):
+                          zlo=h[j-2] if d==1 else h[j]
+                          zhi=l[j] if d==1 else l[j-2]
+                          stage=2;age=j
+                  if stage==0 and np.isfinite(a[j]):
+                      if np.isfinite(pl) and l[j]<pl and c[j]>pl:
+                          d=1;ext=l[j];stage=1;age=j
+                      elif np.isfinite(ph) and h[j]>ph and c[j]<ph:
+                          d=-1;ext=h[j];stage=1;age=j
+              return sig,stop
+          @njit
+          def orb(h,l,c,mins,days,start,span,window):
+              s=np.zeros(len(c),np.int8);hi=-1.;lo=1e30;day=-1;used=False
+              for j in range(1,len(c)):
+                  if days[j]!=day:day=days[j];hi=-1.;lo=1e30;used=False
+                  m=mins[j]
+                  if start<=m<start+span:hi=max(hi,h[j]);lo=min(lo,l[j]);continue
+                  if start+span<=m<start+window and hi>0 and not used:
+                      if c[j]>hi and c[j-1]<=hi:s[j]=1;used=True
+                      elif c[j]<lo and c[j-1]>=lo:s[j]=-1;used=True
+              return s
+          @njit
+          def engine(op,hi,lo,cl,fund,sig,stop0,ex,trail,n,beg,lev,risk,cost,fixed):
+              cash=1000.;peak=cash;dd=0.;side=0;qty=0.;ep=0.;stop=0.;tp=0.;before=0.
+              fee=.0005*cost;skid=.0002*cost;mm=.005
+              opens=0;closes=0;wins=0;gp=0.;gl=0.;fees=0.;funding=0.;targets=0;stops=0;other=0;liq=0
+              for i in range(beg,len(op)):
+                  old=side
+                  if side:
+                      fc=-side*qty*op[i]*fund[i];cash+=fc;funding+=fc
+                  if i%n==0:
+                      j=i//n-1
+                      if side and not fixed:
+                          if ex[j]==side:
+                              px=op[i]*(1-side*skid);ff=qty*px*fee
+                              cash+=side*qty*(px-ep)-ff;fees+=ff;side=0;other+=1
+                          elif np.isfinite(trail[j]) and side*(op[i]-trail[j])>0 and side*(trail[j]-stop)>0:stop=trail[j]
+                      if old==0 and sig[j]!=0 and cash>0:
+                          d=sig[j];p=op[i]*(1+d*skid);s=stop0[j]
+                          if np.isfinite(s) and s>0 and d*(op[i]-s)>0 and d*(p-s)>0:
+                              q=cash*lev/p
+                              if risk>0:q=min(q,cash*risk/(abs(p-s)+p*(2*fee+skid)))
+                              if q>0:
+                                  side=d;before=cash;ep=p;stop=s;tp=p+d*2*abs(p-s)
+                                  qty=q;ff=qty*p*fee;cash-=ff;fees+=ff;opens+=1
+                  if side:
+                      lp=(ep-side*cash/qty)/(1-side*mm)
+                      liquidation_first=lp>0 and side*(lp-stop)>0
+                      effective=lp if liquidation_first else stop
+                      hit=lo[i]<=effective if side==1 else hi[i]>=effective
+                      if hit:
+                          raw=min(op[i],effective) if side==1 else max(op[i],effective)
+                          px=raw*(1-side*skid);ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff;fees+=ff;side=0
+                          if liquidation_first:liq+=1
+                          else:stops+=1
+                          cash=max(0.,cash)
+                      elif fixed and (hi[i]>=tp if side==1 else lo[i]<=tp):
+                          px=tp*(1-side*skid);ff=qty*px*fee
+                          cash+=side*qty*(px-ep)-ff;fees+=ff;side=0;targets+=1
+                  if side and i==len(op)-1:
+                      px=cl[i]*(1-side*skid);ff=qty*px*fee
+                      cash+=side*qty*(px-ep)-ff;fees+=ff;side=0;other+=1
+                  if side==0 and opens>closes:
+                      pnl=cash-before;closes+=1
+                      if pnl>0:wins+=1;gp+=pnl
+                      else:gl-=pnl
+                  eq=cash+side*qty*(cl[i]-ep) if side else cash
+                  peak=max(peak,eq);dd=max(dd,1-eq/peak)
+                  if cash<=0 and side==0:break
+              return cash,dd,opens,closes,wins,gp,gl,fees,funding,targets,stops,other,liq
+          out=[]
+          def record(name,n,s,c,a,ex=None,trail=None,st=None,native=False):
+              s=np.ascontiguousarray(s,np.int8)
+              ex=np.zeros(len(s),np.int8) if ex is None else np.ascontiguousarray(ex,np.int8)
+              trail=np.full(len(s),np.nan) if trail is None else arr(trail)
+              if st is None:st=c-s*1.5*a
+              st=arr(st)
+              # Native and standardized 2R are separate; no selection on best year's parameters.
+              for fixed in ((True,False) if native else (True,)):
+                  for label,lev,risk,cost in (("1x",1,0.,1.),("2x",2,0.,1.),("5x",5,0.,1.),("risk1",2,.01,1.),("risk1_cost2",2,.01,2.)):
+                      z=engine(op,hi,lo,cl,fund,s,st,ex,trail,n,beg,lev,risk,cost,fixed)
+                      d=dict(zip(("equity","dd","opens","closes","wins","gp","gl","fees","funding","targets","stops","other","liq"),z))
+                      assert d["opens"]==d["closes"]==d["targets"]+d["stops"]+d["other"]+d["liq"],d
+                      d.update(year=YEAR,name=name,minutes=n,exit="2R" if fixed else "native",size=label,ret=d["equity"]/1000-1,win=d["wins"]/d["closes"] if d["closes"] else None,pf=d["gp"]/d["gl"] if d["gl"] else None)
+                      out.append(d)
+              print("MODEL",name,n,int(np.count_nonzero(s[beg//n-1:])),flush=True)
+          def make(n):
+              o=op[::n];h=hi.reshape(-1,n).max(axis=1);l=lo.reshape(-1,n).min(axis=1);c=cl[n-1::n]
+              v=vol.reshape(-1,n).sum(axis=1);b=buy.reshape(-1,n).sum(axis=1)
+              dates=pd.to_datetime(ts[::n],unit="ms",utc=True)
+              days=ts[::n]//86400000
+              vw=arr(pd.Series(((h+l+c)/3)*v).groupby(days).cumsum()/pd.Series(v).groupby(days).cumsum())
+              a=atr(h,l,c,14);e9=ema(c,9);e21=ema(c,21);e20=ema(c,20);e50=ema(c,50);e200=ema(c,200)
+              ad,pdi,mdi=adx(h,l,c);r=rsi(c,14);r7=rsi(c,7)
+              def local(tz):
+                  t=dates.tz_convert(tz);return np.asarray(t.hour*60+t.minute,np.int64),np.asarray(t.year*10000+t.month*100+t.day,np.int64)
+              lm,ld=local("Europe/London");nm,nd=local("America/New_York")
+              session=((lm>=480)&(lm<600))|((nm>=570)&(nm<690))
+              trn=direction((e20>e50)&(c>vw),(e20<e50)&(c<vw))
+              return o,h,l,c,v,b,vw,a,e9,e21,e20,e50,e200,ad,pdi,mdi,r,r7,session,trn,lm,ld,nm,nd
+          for n in (1,5):
+              o,h,l,c,v,b,vw,a,e9,e21,e20,e50,e200,ad,pdi,mdi,r,r7,session,trn,lm,ld,nm,nd=make(n)
+              up=c>e200;dn=c<e200
+              # 01 original displayed BB multiplier 1.5, KC 1.5, 20; release first gray bar.
+              mid=sma(c,20);sd=arr(ser(c).rolling(20).std(ddof=0));kc=sma(tr(h,l,c),20)
+              sq=1.5*sd<1.5*kc;release=(~sq)&np.r_[False,sq[:-1]]
+              mom=linreg(c-( (highest(h,20)+lowest(l,20))/2+mid)/2,20)
+              s=direction(release&(mom>0),release&(mom<0))
+              fade=direction((mom<=prev(mom)),(mom>=prev(mom)))
+              record("01_Squeeze",n,s,c,a,fade,native=True)
+              record("01b_Squeeze_ADX",n,mask(s,(ad>25)&(pdi>mdi),(ad>25)&(mdi>pdi)),c,a,fade,native=True)
+              # 02 UT dual 6/10 long, 7/20 short with EMA200.
+              tl,dl=ratchet(c,6*atr(h,l,c,10));tt,dt=ratchet(c,7*atr(h,l,c,20))
+              f1=flip(dl);f2=flip(dt);s=direction((f1==1)&up,(f2==-1)&dn)
+              ex=direction(f1==-1,f2==1);trail=np.where(dl==1,tl,tt)
+              record("02_UT_dual_EMA200",n,s,c,a,ex,trail,native=True)
+              # 03 SuperTrend HL2 +/- 3 ATR10.
+              t,d=bands(c,(h+l)/2-3*atr(h,l,c,10),(h+l)/2+3*atr(h,l,c,10));s=flip(d)
+              record("03_SuperTrend",n,s,c,a,-s,t,native=True)
+              record("03b_ST_EMA200_ADX",n,mask(s,up&(ad>25)&(pdi>mdi),dn&(ad>25)&(mdi>pdi)),c,a,-s,t,native=True)
+              # 04 proxy, not LuxAlgo signals: trend EMA20/50 + ST confirmation.
+              record("04_PROXY_SignalsOverlays",n,mask(s,(e20>e50)&(ad>20),(e20<e50)&(ad>20)),c,a,-s,t,native=True)
+              # 05 proxy, confirmed RSI divergence with trend restriction; 8 RSI divergence combo.
+              div=divsignals(h,l,c,r);record("05_PROXY_OscillatorMatrix",n,mask(div,up,dn),c,a)
+              record("C5_RSI7_divergence",n,mask(divsignals(h,l,c,r7),up,dn),c,a)
+              # 06 SMC approximation: confirmed sweep, displacement, FVG retest and session.
+              s,st=smc(o,h,l,c,a,session,trn,False);record("06_PROXY_SMC_FVG",n,s,c,a,st=st)
+              s,st=smc(o,h,l,c,a,session,trn,True);record("C8_SMC_structure_state",n,s,c,a,st=st)
+              # 07 causal Lorentzian nearest-neighbor proxy, 5m only to keep run bounded.
+              if n==5:
+                  typ=(h+l+c)/3;esa=ema(typ,10);dev=ema(abs(typ-esa),10);wt=ema((typ-esa)/np.maximum(.015*dev,1e-12),21)
+                  mad=arr(ser(typ).rolling(20).apply(lambda x:np.mean(abs(x-x.mean())),raw=True))
+                  cci=(typ-sma(typ,20))/np.maximum(.015*mad,1e-12)
+                  f=np.column_stack((r/100,np.clip(wt,-150,150)/150,np.clip(cci,-300,300)/300,ad/100))
+                  kd=knn(c,f);ks=flip(kd)
+                  record("07_PROXY_Lorentzian",n,ks,c,a,-ks,native=True)
+                  record("07b_KNN_EMA200",n,mask(ks,up,dn),c,a,-ks,native=True)
+              # 08 Chandelier close extrema ATR1*2 plus ZLSMA50.
+              z1=linreg(c,50);z=z1+(z1-linreg(z1,50))
+              t,d=bands(c,c-2*atr(h,l,c,1),c+2*atr(h,l,c,1));s=mask(flip(d),c>z,c<z)
+              record("08_CE_ZLSMA",n,s,c,a,-cross(c,z),native=True)
+              # 09 HalfTrend amplitude2, ATR100/2 channel, confirmation at close.
+              t,d=halftrend(h,l,c,highest(h,2),lowest(l,2),sma(h,2),sma(l,2),atr(h,l,c,100)/2)
+              s=flip(d);record("09_HalfTrend_EMA200",n,mask(s,up,dn),c,a,-s,native=True)
+              record("09b_HalfTrend",n,s,c,a,-s,native=True)
+              # 10 WaveTrend extreme crossover.
+              typ=(h+l+c)/3;esa=ema(typ,10);dev=ema(abs(typ-esa),10);w=ema((typ-esa)/np.maximum(.015*dev,1e-12),21);w2=sma(w,4)
+              s=mask(cross(w,w2),(w<=-53)|(prev(w)<=-53),(w>=53)|(prev(w)>=53))
+              record("10_WaveTrend_extreme",n,s,c,a,-cross(w,w2),native=True)
+              record("10b_WT_EMA200",n,mask(s,up,dn),c,a,-cross(w,w2),native=True)
+              # 11 proxy candle delta vs actual taker delta from Binance volume fields, not price-level footprint.
+              breakout=direction((c>prev(highest(h,20)))&(prev(c)<=np.r_[np.nan,np.nan,highest(h,20)[:-2]]),(c<prev(lowest(l,20)))&(prev(c)>=np.r_[np.nan,np.nan,lowest(l,20)[:-2]]))
+              for name,delta in (("11_Delta_candle_proxy",v*(c-o)/np.maximum(h-l,1e-12)),("11b_Delta_taker_actual",2*b-v)):
+                  cvd5=arr(ser(delta).rolling(5).sum())
+                  record(name,n,mask(breakout,cvd5>0,cvd5<0),c,a)
+              # fourth image EMA cross + 200; ORB first 15m, 2h window both sessions.
+              s=cross(e9,e21);record("C1_EMA9_21_200",n,mask(s,up,dn),c,a,-s,native=True)
+              for name,mins,days,start0 in (("C7_ORB_London",lm,ld,480),("C7_ORB_NY",nm,nd,570)):
+                  record(name,n,orb(h,l,c,mins,days,start0,15,120),c,a)
+          # 12 VWAP 5m context / 1m reclaim; never expose unfinished 5m candle.
+          o,h,l,c,v,b,vw,a,e9,e21,e20,e50,e200,ad,pdi,mdi,r,r7,session,trn,lm,ld,nm,nd=make(1)
+          O,H,L,C,V,B,VW,A,E9,E21,E20,E50,E200,AD,PDI,MDI,R,R7,SESSION,TRN,LM,LD,NM,ND=make(5)
+          def expand(x):
+              y=np.repeat(x,5);return np.r_[np.full(4,np.nan),y[:-4]]
+          bias=expand(direction((C>VW)&(E9>E21),(C<VW)&(E9<E21)))
+          bias50=expand(direction((E9>E21)&(E21>E50),(E9<E21)&(E21<E50)))
+          reclaim=direction((l<=e9)&(c>e9)&(c>o)&(prev(c)<=prev(e9)),(h>=e9)&(c<e9)&(c<o)&(prev(c)>=prev(e9)))
+          s=mask(reclaim,bias==1,bias==-1)
+          record("12_VWAP_EMA_pullback",1,s,c,a)
+          record("12b_VWAP_RSI_session",1,mask(s,(r>50)&session,(r<50)&session),c,a)
+          bb=sma(c,20);std=arr(ser(c).rolling(20).std(ddof=0))
+          rv=v>=1.5*prev(sma(v,20))
+          s=mask(reclaim,(bias50==1)&rv&(r>50)&(c>vw)&(c>bb)&(c<bb+2*std),(bias50==-1)&rv&(r<50)&(c<vw)&(c<bb)&(c>bb-2*std))
+          record("STACK_crypto_24h_RVOL",1,s,c,a)
+          # Explicit causal alignment check at 1m index 4, 5; first four have no completed 5m.
+          x=expand(np.arange(len(C),dtype=float));assert np.all(np.isnan(x[:4])) and x[4]==x[5]==0 and x[9]==1
+          assert len(out)>0 and len({(d["name"],d["minutes"],d["exit"],d["size"]) for d in out})==len(out)
+          pd.DataFrame(out).to_csv(f"annual-{YEAR}.csv",index=False)
+          for d in out:print("RESULT",json.dumps(d),flush=True)
+          print("COMPLETE",YEAR,len(out),flush=True)
+          PY
+          python -m py_compile backtest.py
+          python -u backtest.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scalp-atlas-${{ matrix.year }}
+          path: |
+            annual-*.csv
+            backtest.py
